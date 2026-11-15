@@ -243,7 +243,10 @@
     try {
       const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=1`;
       const res = await apiFetch(url, { headers: { 'User-Agent': 'Audion/1.0' } });
-      if (res.ok) {
+      if (res.status === 429) {
+        console.warn(`${PLUGIN_LABEL} iTunes rate limited (429), pausing briefly...`);
+        await new Promise(r => setTimeout(r, 1200));
+      } else if (res.ok) {
         const json = await res.json();
         if (json.results && json.results.length > 0) {
           const r = json.results[0];
@@ -267,9 +270,15 @@
     try {
       const url = `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=1`;
       const res = await apiFetch(url, { headers: { 'User-Agent': 'Audion/1.0' } });
-      if (res.ok) {
+      if (res.status === 429) {
+        console.warn(`${PLUGIN_LABEL} Deezer rate limited (429), pausing briefly...`);
+        await new Promise(r => setTimeout(r, 1200));
+      } else if (res.ok) {
         const json = await res.json();
-        if (json.data && json.data.length > 0) {
+        if (json.error && json.error.code === 4) {
+          console.warn(`${PLUGIN_LABEL} Deezer quota exceeded, pausing briefly...`);
+          await new Promise(r => setTimeout(r, 1200));
+        } else if (json.data && json.data.length > 0) {
           const r = json.data[0];
           const result = {
             title:  r.title || title,
@@ -3520,6 +3529,14 @@
             throw new DOMException('Metadata fix stopped by user', 'AbortError');
           }
 
+          // Polite pacing delay between track metadata lookups to prevent rate limits
+          if (i > 0) {
+            await new Promise(r => setTimeout(r, 350));
+            if (signal.aborted) {
+              throw new DOMException('Metadata fix stopped by user', 'AbortError');
+            }
+          }
+
           const idx = selectedIndices[i];
           const t = tracks[idx];
           if (!t) continue;
@@ -4006,6 +4023,14 @@
         for (let i = 0; i < total; i++) {
           if (signal.aborted) {
             throw new DOMException('Metadata fix stopped by user', 'AbortError');
+          }
+
+          // Polite pacing delay between track metadata lookups to prevent rate limits
+          if (i > 0) {
+            await new Promise(r => setTimeout(r, 350));
+            if (signal.aborted) {
+              throw new DOMException('Metadata fix stopped by user', 'AbortError');
+            }
           }
 
           const idx = selectedIndices[i];

@@ -26,33 +26,43 @@
     },
   };
 
-  // Stream resolution backends (InnerTube players + fallbacks)
-  // ANDROID_VR is prioritized first because it returns direct un-ciphered URLs without requiring a PO Token.
+  // Stream resolution backends (InnerTube players)
+  // TVHTML5 & WEB_REMIX support SAPISIDHASH cookie auth; ANDROID_VR / IOS / ANDROID are anonymous fallbacks.
   const STREAM_CONTEXTS = [
+    {
+      label: 'tv',
+      key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
+      clientId: '7',
+      supportsAuth: true,
+      needsSts: true,
+      origin: 'https://www.youtube.com',
+      context: { client: { clientName: 'TVHTML5', clientVersion: '7.20250212.14.00', hl: 'en', gl: 'US' } },
+      userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    },
+    {
+      label: 'web_remix',
+      key:   'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30',
+      clientId: '67',
+      supportsAuth: true,
+      needsSts: true,
+      origin: 'https://music.youtube.com',
+      context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250212.01.00', hl: 'en', gl: 'US' } },
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+    },
     {
       label: 'android_vr',
       key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
       clientId: '28',
-      context: { client: { clientName: 'ANDROID_VR', clientVersion: '1.60.19', deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '12', hl: 'en', gl: 'US' } },
-      userAgent: 'Mozilla/5.0 (Android 12; VR) AppleWebKit/537.36',
-    },
-    {
-      label: 'android_music',
-      key:   'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30',
-      clientId: '21',
-      context: { client: { clientName: 'ANDROID_MUSIC', clientVersion: '7.29.52', androidSdkVersion: 30, osName: 'Android', osVersion: '11', hl: 'en', gl: 'US' } },
-      userAgent: 'com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 11) gzip',
-    },
-    {
-      label: 'tv_embedded',
-      key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
-      clientId: '85',
-      context: { client: { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0', hl: 'en', gl: 'US' }, thirdParty: { embedUrl: 'https://www.youtube.com/' } },
+      supportsAuth: false,
+      context: { client: { clientName: 'ANDROID_VR', clientVersion: '1.61.48', deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '14', hl: 'en', gl: 'US' } },
+      userAgent: 'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 14; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip',
     },
     {
       label: 'ios',
       key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
       clientId: '5',
+      supportsAuth: false,
+      allowHlsFallback: true,
       context: { client: { clientName: 'IOS', clientVersion: '21.26.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', hl: 'en', gl: 'US' } },
       userAgent: 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X; en_US)',
     },
@@ -60,6 +70,7 @@
       label: 'android',
       key:   'AIzaSyA8eiZmM1fadkCPco2mFCOFqNTKFz7a_WA',
       clientId: '3',
+      supportsAuth: false,
       context: { client: { clientName: 'ANDROID', clientVersion: '21.26.364', androidSdkVersion: 30, osName: 'Android', osVersion: '11', hl: 'en', gl: 'US' } },
       userAgent: 'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip',
     },
@@ -1648,62 +1659,239 @@
     return null;
   }
 
+  function resetVisitorData() {
+    cachedVisitorData = null;
+    visitorDataAttempted = false;
+  }
+
+  function extractSapisid(cookie) {
+    if (!cookie || typeof cookie !== 'string') return null;
+    const match = cookie.match(/(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID|__Secure-1PAPISID)=([^;\s]+)/);
+    return match ? match[1] : null;
+  }
+
+  async function buildSapisidAuthHeader(cookie, origin = 'https://music.youtube.com') {
+    const sapisid = extractSapisid(cookie);
+    if (!sapisid || !globalThis.crypto?.subtle) return null;
+    const ts = Math.floor(Date.now() / 1000);
+    const input = new TextEncoder().encode(`${ts} ${sapisid} ${origin}`);
+    const digest = await crypto.subtle.digest('SHA-1', input);
+    const hash = Array.from(new Uint8Array(digest))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `SAPISIDHASH ${ts}_${hash}`;
+  }
+
+  let cachedPlayerDecipher = null;
+  let playerDecipherPromise = null;
+
+  function parseSigOpsFromPlayerJs(js) {
+    const stsMatch = js.match(/signatureTimestamp[:=]\s*(\d+)/);
+    const sts = stsMatch ? Number(stsMatch[1]) : null;
+
+    // Locate the main decipher function: var xx=function(a){a=a.split(""); ... return a.join("")}
+    const fnMatch = js.match(/([a-zA-Z0-9_$]+)=function\(a\)\{a=a\.split\(""\);([^}]+);return a\.join\(""\)\}/);
+    if (!fnMatch) return { sts, decipherSig: null };
+
+    const body = fnMatch[2];
+    const helperNameMatch = body.match(/([a-zA-Z0-9_$]+)\.[a-zA-Z0-9_$]+\(a,\d+\)/);
+    if (!helperNameMatch) return { sts, decipherSig: null };
+    const helperName = helperNameMatch[1].replace(/\$/g, '\\$');
+
+    const helperObjMatch = js.match(new RegExp(`var ${helperName}=\\{([\\s\\S]*?)\\};`));
+    if (!helperObjMatch) return { sts, decipherSig: null };
+
+    const methodMap = {};
+    const methodRegex = /([a-zA-Z0-9_$]+):function\([^)]*\)\{([^}]*)\}/g;
+    let m;
+    while ((m = methodRegex.exec(helperObjMatch[1])) !== null) {
+      const name = m[1];
+      const code = m[2];
+      if (code.includes('reverse()')) methodMap[name] = 'reverse';
+      else if (code.includes('splice(')) methodMap[name] = 'splice';
+      else if (code.includes('a[0]')) methodMap[name] = 'swap';
+    }
+
+    const steps = [];
+    const callRegex = new RegExp(`${helperName}\\.([a-zA-Z0-9_$]+)\\(a,(\\d+)\\)`, 'g');
+    let c;
+    while ((c = callRegex.exec(body)) !== null) {
+      const op = methodMap[c[1]];
+      const arg = Number(c[2]);
+      if (op) steps.push({ op, arg });
+    }
+
+    if (!steps.length) return { sts, decipherSig: null };
+
+    const decipherSig = (sig) => {
+      const a = String(sig).split('');
+      for (const { op, arg } of steps) {
+        if (op === 'reverse') a.reverse();
+        else if (op === 'splice') a.splice(0, arg);
+        else if (op === 'swap') {
+          const tmp = a[0];
+          a[0] = a[arg % a.length];
+          a[arg % a.length] = tmp;
+        }
+      }
+      return a.join('');
+    };
+    return { sts, decipherSig };
+  }
+
+  async function getPlayerDecipherer(apiFetch) {
+    if (cachedPlayerDecipher) return cachedPlayerDecipher;
+    if (playerDecipherPromise) return playerDecipherPromise;
+
+    playerDecipherPromise = (async () => {
+      try {
+        const apiRes = await fetchWithTimeout(apiFetch, 'https://www.youtube.com/iframe_api', {}, 4000);
+        if (!apiRes.ok) return { sts: null, decipherSig: null };
+        const apiText = await apiRes.text();
+        const hashMatch = apiText.match(/\/s\/player\/([a-zA-Z0-9_-]+)\//);
+        if (!hashMatch) return { sts: null, decipherSig: null };
+        const playerUrl = `https://www.youtube.com/s/player/${hashMatch[1]}/player_ias.vflset/en_US/base.js`;
+        const jsRes = await fetchWithTimeout(apiFetch, playerUrl, {}, 6000);
+        if (!jsRes.ok) return { sts: null, decipherSig: null };
+        const js = await jsRes.text();
+        const parsed = parseSigOpsFromPlayerJs(js);
+        cachedPlayerDecipher = parsed;
+        return parsed;
+      } catch {
+        return { sts: null, decipherSig: null };
+      } finally {
+        playerDecipherPromise = null;
+      }
+    })();
+
+    return playerDecipherPromise;
+  }
+
+  function decipherFormatUrl(format, decipherSig) {
+    if (format.url) return format.url;
+    const rawCipher = format.signatureCipher || format.cipher;
+    if (!rawCipher || !decipherSig) return null;
+    const params = new URLSearchParams(rawCipher);
+    const baseUrl = params.get('url');
+    const s = params.get('s');
+    const sp = params.get('sp') || 'signature';
+    if (!baseUrl) return null;
+    if (!s) return baseUrl;
+    const sig = decipherSig(s);
+    const parsed = new URL(baseUrl);
+    parsed.searchParams.set(sp, sig);
+    return parsed.toString();
+  }
+
   const streamCache = new Map(); // videoId -> { info, exp }
   const STREAM_TTL_MS = 20 * 60 * 1000; // googlevideo URLs last hours; refresh early
 
-  async function requestPlayer(ctx, videoId, visitorData, apiFetch) {
+  async function requestPlayer(ctx, videoId, visitorData, apiFetch, { cookie = '', sts = null } = {}) {
     const url = `https://www.youtube.com/youtubei/v1/player?key=${ctx.key}&prettyPrint=false`;
     const client = visitorData ? { ...ctx.context.client, visitorData } : ctx.context.client;
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-YouTube-Client-Name': ctx.clientId,
+      'X-YouTube-Client-Version': ctx.context.client.clientVersion,
+      ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+      ...(ctx.userAgent ? { 'User-Agent': ctx.userAgent } : {}),
+    };
+
+    if (ctx.supportsAuth && cookie) {
+      const origin = ctx.origin || 'https://music.youtube.com';
+      const authHeader = await buildSapisidAuthHeader(cookie, origin);
+      headers['Cookie'] = cookie;
+      headers['Origin'] = origin;
+      headers['X-Origin'] = origin;
+      headers['X-Goog-AuthUser'] = '0';
+      if (authHeader) headers['Authorization'] = authHeader;
+    }
+
+    const body = {
+      context: { ...ctx.context, client },
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+      ...(ctx.needsSts && sts ? { playbackContext: { contentPlaybackContext: { signatureTimestamp: sts } } } : {}),
+    };
+
     const res = await fetchWithTimeout(apiFetch, url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-YouTube-Client-Name': ctx.clientId,
-        'X-YouTube-Client-Version': ctx.context.client.clientVersion,
-        ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
-        ...(ctx.userAgent ? { 'User-Agent': ctx.userAgent } : {}),
-      },
-      body: JSON.stringify({
-        context: { ...ctx.context, client },
-        videoId,
-        contentCheckOk: true,
-        racyCheckOk: true,
-      }),
+      headers,
+      body: JSON.stringify(body),
     }, 5000);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   }
 
-  async function resolveStreamInfo(videoId, apiFetch, { force = false } = {}) {
+  async function resolveStreamInfo(videoId, apiFetch, { force = false, cookie = '' } = {}) {
     if (!force) {
       const hit = streamCache.get(videoId);
       if (hit && hit.exp > Date.now()) return hit.info;
     }
 
     const visitorData = await getVisitorData(apiFetch);
+    const hasCookie = Boolean(cookie && cookie.trim());
+    const baseContexts = hasCookie
+      ? [
+          ...STREAM_CONTEXTS.filter(c => c.supportsAuth),
+          ...STREAM_CONTEXTS.filter(c => !c.supportsAuth),
+        ]
+      : [
+          ...STREAM_CONTEXTS.filter(c => c.label === 'android_vr'),
+          ...STREAM_CONTEXTS.filter(c => c.label !== 'android_vr'),
+        ];
+
     const ordered = lastWorkingContextLabel
       ? [
-          ...STREAM_CONTEXTS.filter(c => c.label === lastWorkingContextLabel),
-          ...STREAM_CONTEXTS.filter(c => c.label !== lastWorkingContextLabel),
+          ...baseContexts.filter(c => c.label === lastWorkingContextLabel),
+          ...baseContexts.filter(c => c.label !== lastWorkingContextLabel),
         ]
-      : STREAM_CONTEXTS;
+      : baseContexts;
 
+    const { sts, decipherSig } = await getPlayerDecipherer(apiFetch);
     const errors = [];
+    let sawLoginRequired = false;
+
     for (const ctx of ordered) {
       try {
-        const data = await requestPlayer(ctx, videoId, visitorData, apiFetch);
+        const data = await requestPlayer(ctx, videoId, visitorData, apiFetch, {
+          cookie: hasCookie ? cookie.trim() : '',
+          sts,
+        });
         const status = data?.playabilityStatus?.status;
         if (status && status !== 'OK') {
+          if (status === 'LOGIN_REQUIRED') sawLoginRequired = true;
           errors.push(`${ctx.label}: ${status} ${data?.playabilityStatus?.reason || ''}`.trim());
           continue;
         }
         const len = Number(data?.videoDetails?.lengthSeconds);
         if (len > 0) videoDurationCache.set(videoId, len);
 
-        const formats = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])]
-          .filter(f => f.url && !f.signatureCipher && !f.cipher);
-        const picked = pickBestAudio(formats);
+        const rawFormats = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])];
+        const resolvedFormats = rawFormats
+          .map(f => {
+            const resolvedUrl = decipherFormatUrl(f, decipherSig);
+            return resolvedUrl ? { ...f, url: resolvedUrl } : null;
+          })
+          .filter(Boolean);
+
+        const picked = pickBestAudio(resolvedFormats);
         if (!picked) {
+          if (ctx.allowHlsFallback && data?.streamingData?.hlsManifestUrl) {
+            lastWorkingContextLabel = ctx.label;
+            const info = {
+              url: data.streamingData.hlsManifestUrl,
+              mimeType: 'application/x-mpegURL',
+              contentLength: null,
+              bitrate: null,
+              headers: ctx.userAgent ? { 'User-Agent': ctx.userAgent } : undefined,
+              client: ctx.label,
+            };
+            streamCache.set(videoId, { info, exp: Date.now() + STREAM_TTL_MS });
+            console.log(`${PLUGIN_LABEL} stream via InnerTube (${ctx.label}) HLS`);
+            return info;
+          }
           errors.push(`${ctx.label}: no direct audio url`);
           continue;
         }
@@ -1725,11 +1913,15 @@
     }
 
     lastWorkingContextLabel = null;
-    throw new Error(`No stream resolved for ${videoId}\n${errors.join('\n')}`);
+    if (sawLoginRequired) resetVisitorData();
+    const authHint = sawLoginRequired && !hasCookie
+      ? '\nHint: YouTube requested sign-in. Add your YouTube Music cookie in Plugin Settings.'
+      : '';
+    throw new Error(`No stream resolved for ${videoId}\n${errors.join('\n')}${authHint}`);
   }
 
-  async function resolveStream(videoId, apiFetch) {
-    return (await resolveStreamInfo(videoId, apiFetch)).url;
+  async function resolveStream(videoId, apiFetch, opts = {}) {
+    return (await resolveStreamInfo(videoId, apiFetch, opts)).url;
   }
 
   // AAC/m4a first (Symphonia can't decode Opus), WebM only as a last resort.
@@ -2590,6 +2782,7 @@
     config: {
       preferredQuality: 'best', // 'best' | 'low'
       preferStudioAudio: true, // auto-switch videos to studio audio tracks
+      cookie: '', // optional music.youtube.com Cookie header for LOGIN_REQUIRED / age-restricted tracks
     },
 
     // Init
@@ -2609,7 +2802,7 @@
       if (api.stream?.registerResolver) {
         api.stream.registerResolver(SOURCE_TYPE, async (externalId) => {
           try {
-            return await resolveStream(externalId, (u, o) => this._apiFetch(u, o));
+            return await resolveStream(externalId, (u, o) => this._apiFetch(u, o), { cookie: this.config.cookie });
           } catch (e) {
             console.error(`${PLUGIN_LABEL} resolver:`, e);
             return null;
@@ -2627,7 +2820,10 @@
           description: 'YouTube Music audio stream provider with query resolution and InnerTube streaming.',
           getStream: async (externalId, quality, options) => {
             try {
-              const info = await resolveStreamInfo(externalId, (u, o) => self._apiFetch(u, o), { force: !!options?.forceRefresh });
+              const info = await resolveStreamInfo(externalId, (u, o) => self._apiFetch(u, o), {
+                force: !!options?.forceRefresh,
+                cookie: self.config.cookie,
+              });
               const isWebm = /webm/.test(info.mimeType);
               return {
                 url: info.url,
@@ -2650,7 +2846,9 @@
               const all = sections.flatMap(s => s.items).filter(i => i.videoId);
               if (!all.length) return null;
               const best = all.find(i => i.isSong && !i.isVideo) || all[0];
-              const info = await resolveStreamInfo(best.videoId, (u, o) => self._apiFetch(u, o));
+              const info = await resolveStreamInfo(best.videoId, (u, o) => self._apiFetch(u, o), {
+                cookie: self.config.cookie,
+              });
               return { url: info.url, headers: info.headers, format: /webm/.test(info.mimeType) ? 'webm' : 'm4a', isFullStream: true };
             } catch (e) {
               console.warn(`${PLUGIN_LABEL} resolveByQuery error:`, e);
@@ -3018,6 +3216,7 @@
           const p = JSON.parse(raw);
           if (p.preferredQuality) this.config.preferredQuality = p.preferredQuality;
           if (typeof p.preferStudioAudio === 'boolean') this.config.preferStudioAudio = p.preferStudioAudio;
+          if (typeof p.cookie === 'string') this.config.cookie = p.cookie;
         }
       } catch (e) { /* ignore */ }
     },
@@ -3280,16 +3479,38 @@
         <p class="ytm-field-hint" style="margin-top:4px;">When playing music videos or video links, automatically resolves to the studio album recording to avoid video dialogue, silence, and sound effects.</p>
 
         <hr class="ytm-divider">
+
+        <p class="ytm-field-label">YouTube Account Cookie (Optional — Fixes LOGIN_REQUIRED)</p>
+        <p class="ytm-field-hint">
+          Paste your <code>music.youtube.com</code> <code>Cookie</code> header (must include <code>SAPISID</code> or <code>__Secure-3PAPISID</code>) to bypass bot-checks and play age-restricted tracks. Stored locally on this device only.
+        </p>
+        <textarea id="ytm-cookie" class="ytm-text-input" rows="3" placeholder="SAPISID=...; __Secure-3PAPISID=...; ..." style="width:100%;font-family:monospace;font-size:11px;resize:vertical;margin-top:6px;">${esc(this.config.cookie || '')}</textarea>
+        <div style="display:flex;gap:8px;margin-top:6px;">
+          <button type="button" class="ytm-add-btn" id="ytm-clear-cookie" style="margin-top:0;">Clear Cookie</button>
+        </div>
+
+        <hr class="ytm-divider">
         <p class="ytm-field-hint" style="text-align:center;">
-          Streams directly via YouTube InnerTube clients (ANDROID_VR, ANDROID_MUSIC, TV_EMBEDDED, IOS, ANDROID).<br>
+          Streams directly via YouTube InnerTube clients (TVHTML5, WEB_REMIX, ANDROID_VR, IOS, ANDROID).<br>
           No API key needed. Data from YouTube Music (music.youtube.com).
         </p>
 
         <button class="ytm-save-btn" id="ytm-settings-save">Save Settings</button>
       `;
 
+      document.getElementById('ytm-clear-cookie').onclick = () => {
+        const el = document.getElementById('ytm-cookie');
+        if (el) el.value = '';
+      };
+
       document.getElementById('ytm-settings-save').onclick = async () => {
         this.config.preferStudioAudio = document.getElementById('ytm-prefer-studio')?.checked ?? true;
+        const nextCookie = (document.getElementById('ytm-cookie')?.value || '').trim();
+        if (nextCookie !== this.config.cookie) {
+          this.config.cookie = nextCookie;
+          streamCache.clear();
+          lastWorkingContextLabel = null;
+        }
         await this._saveConfig();
         document.getElementById('ytm-settings')?.classList.remove('open');
         this._toast('Settings saved');
@@ -6444,7 +6665,7 @@
 
       try {
         // Resolve direct InnerTube stream URL (played by Rust/native or HTML5).
-        const info = await resolveStreamInfo(targetTrack.videoId, (u, o) => this._apiFetch(u, o));
+        const info = await resolveStreamInfo(targetTrack.videoId, (u, o) => this._apiFetch(u, o), { cookie: this.config.cookie });
         const finalUrl = info.url;
 
         const exactDuration = targetTrack.duration || videoDurationCache.get(targetTrack.videoId) || null;

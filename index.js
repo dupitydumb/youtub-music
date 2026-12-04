@@ -65,20 +65,6 @@
     },
   ];
 
-  const PIPED_INSTANCES = [
-    'https://pipedapi.kavin.rocks',
-    'https://api.piped.private.coffee',
-    'https://pipedapi.leptons.xyz',
-    'https://pipedapi.tokhmi.xyz',
-  ];
-
-  const INVIDIOUS_INSTANCES = [
-    'https://yewtu.be',
-    'https://invidious.flokinet.to',
-    'https://inv.tux.pizza',
-    'https://vid.puffyan.us',
-  ];
-
   // Editorial mood category tokens (bypasses unvetted regional community playlists)
   const HOME_VIBES = {
     for_you:   { label: 'For You' },
@@ -823,20 +809,6 @@
     });
     if (!res.ok) throw new Error(`YTMusic InnerTube ${endpoint} HTTP ${res.status}`);
     return res.json();
-  }
-
-  async function tryInstances(instances, buildUrl, apiFetch, buildOpts) {
-    const errs = [];
-    for (const base of instances) {
-      try {
-        const url = typeof buildUrl === 'function' ? buildUrl(base) : `${base}${buildUrl}`;
-        const opts = buildOpts ? buildOpts(base) : {};
-        const res = await apiFetch(url, opts);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return { data: await res.json(), base };
-      } catch (e) { errs.push(`${base}: ${e.message}`); }
-    }
-    throw new Error(`All instances failed:\n${errs.join('\n')}`);
   }
 
   // Parsers
@@ -1676,145 +1648,102 @@
     return null;
   }
 
-  async function raceInstances(instances, buildUrl, apiFetch, pickFn, timeoutMs = 4000) {
-    if (!instances || !instances.length) throw new Error('No instances configured');
-    return await Promise.any(
-      instances.map(async (base) => {
-        const url = typeof buildUrl === 'function' ? buildUrl(base) : `${base}${buildUrl}`;
-        const res = await fetchWithTimeout(apiFetch, url, {}, timeoutMs);
-        if (!res.ok) throw new Error(`${base}: HTTP ${res.status}`);
-        const data = await res.json();
-        const streamUrl = pickFn(data);
-        if (!streamUrl) throw new Error(`${base}: No playable audio stream`);
-        return { data, streamUrl, base };
+  const streamCache = new Map(); // videoId -> { info, exp }
+  const STREAM_TTL_MS = 20 * 60 * 1000; // googlevideo URLs last hours; refresh early
+
+  async function requestPlayer(ctx, videoId, visitorData, apiFetch) {
+    const url = `https://www.youtube.com/youtubei/v1/player?key=${ctx.key}&prettyPrint=false`;
+    const client = visitorData ? { ...ctx.context.client, visitorData } : ctx.context.client;
+    const res = await fetchWithTimeout(apiFetch, url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-YouTube-Client-Name': ctx.clientId,
+        'X-YouTube-Client-Version': ctx.context.client.clientVersion,
+        ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+        ...(ctx.userAgent ? { 'User-Agent': ctx.userAgent } : {}),
+      },
+      body: JSON.stringify({
+        context: { ...ctx.context, client },
+        videoId,
+        contentCheckOk: true,
+        racyCheckOk: true,
       }),
-    );
+    }, 5000);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
   }
 
-  async function resolveStreamInfo(videoId, apiFetch) {
-    const INNERTUBE_BASE = 'https://www.youtube.com/youtubei/v1';
-    const visitorData = await getVisitorData(apiFetch);
+  async function resolveStreamInfo(videoId, apiFetch, { force = false } = {}) {
+    if (!force) {
+      const hit = streamCache.get(videoId);
+      if (hit && hit.exp > Date.now()) return hit.info;
+    }
 
-    // Try the most recently successful InnerTube client first, then the rest
-    const orderedContexts = lastWorkingContextLabel
+    const visitorData = await getVisitorData(apiFetch);
+    const ordered = lastWorkingContextLabel
       ? [
           ...STREAM_CONTEXTS.filter(c => c.label === lastWorkingContextLabel),
           ...STREAM_CONTEXTS.filter(c => c.label !== lastWorkingContextLabel),
         ]
       : STREAM_CONTEXTS;
 
-    // InnerTube un-ciphered clients (4s cap per client so we don't stall on a blocked client)
-    let rawStreamUrl = null;
-    let streamHeaders = undefined;
-    for (const ctx of orderedContexts) {
+    const errors = [];
+    for (const ctx of ordered) {
       try {
-        const url = `${INNERTUBE_BASE}/player?key=${ctx.key}&prettyPrint=false`;
-        const clientPayload = visitorData
-          ? { ...ctx.context.client, visitorData }
-          : ctx.context.client;
-        const res = await fetchWithTimeout(apiFetch, url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-YouTube-Client-Name': ctx.clientId,
-            'X-YouTube-Client-Version': ctx.context.client.clientVersion,
-            ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
-            ...(ctx.userAgent ? { 'User-Agent': ctx.userAgent } : {}),
-          },
-          body: JSON.stringify({
-            context: { ...ctx.context, client: clientPayload },
-            videoId,
-            playbackContext: { contentPlaybackContext: { signatureTimestamp: 19950 } },
-          }),
-        }, 4000);
-        if (!res.ok) continue;
-        const data = await res.json();
+        const data = await requestPlayer(ctx, videoId, visitorData, apiFetch);
         const status = data?.playabilityStatus?.status;
-        if (status && status !== 'OK' && status !== 'CONTENT_CHECK_REQUIRED') continue;
+        if (status && status !== 'OK') {
+          errors.push(`${ctx.label}: ${status} ${data?.playabilityStatus?.reason || ''}`.trim());
+          continue;
+        }
         const len = Number(data?.videoDetails?.lengthSeconds);
         if (len > 0) videoDurationCache.set(videoId, len);
 
-        const all = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])];
-        const plain = all.filter(f => f.url && !f.signatureCipher && !f.cipher);
-        const picked = pickBestAudio(plain);
-        if (picked) {
-          lastWorkingContextLabel = ctx.label;
-          console.log(`${PLUGIN_LABEL} stream via InnerTube (${ctx.label})`);
-          rawStreamUrl = picked;
-          if (ctx.userAgent) {
-            streamHeaders = { 'User-Agent': ctx.userAgent };
-          }
-          break;
+        const formats = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])]
+          .filter(f => f.url && !f.signatureCipher && !f.cipher);
+        const picked = pickBestAudio(formats);
+        if (!picked) {
+          errors.push(`${ctx.label}: no direct audio url`);
+          continue;
         }
+        lastWorkingContextLabel = ctx.label;
+        const info = {
+          url: picked.url,
+          mimeType: picked.mimeType || '',
+          contentLength: Number(picked.contentLength) || null,
+          bitrate: picked.bitrate || picked.averageBitrate || null,
+          headers: ctx.userAgent ? { 'User-Agent': ctx.userAgent } : undefined,
+          client: ctx.label,
+        };
+        streamCache.set(videoId, { info, exp: Date.now() + STREAM_TTL_MS });
+        console.log(`${PLUGIN_LABEL} stream via InnerTube (${ctx.label}) ${info.mimeType}`);
+        return info;
       } catch (e) {
-        console.warn(`${PLUGIN_LABEL} InnerTube ${ctx.label}:`, e.message);
+        errors.push(`${ctx.label}: ${e.message}`);
       }
     }
 
-    // Piped fallback (raced in parallel with 4s timeout; Invidious removed)
-    if (!rawStreamUrl) {
-      try {
-        const { data, streamUrl } = await raceInstances(
-          PIPED_INSTANCES,
-          base => `${base}/streams/${videoId}`,
-          apiFetch,
-          data => pickBestAudioPiped(data?.audioStreams || []),
-          4000,
-        );
-        if (data?.duration > 0) videoDurationCache.set(videoId, data.duration);
-        console.log(`${PLUGIN_LABEL} stream via Piped`);
-        rawStreamUrl = streamUrl;
-      } catch (e) { console.warn(`${PLUGIN_LABEL} Piped:`, e.message || e); }
-    }
-
-    if (!rawStreamUrl) throw new Error(`No stream resolved for ${videoId}`);
-    return { url: rawStreamUrl, headers: streamHeaders };
+    lastWorkingContextLabel = null;
+    throw new Error(`No stream resolved for ${videoId}\n${errors.join('\n')}`);
   }
 
   async function resolveStream(videoId, apiFetch) {
-    const info = await resolveStreamInfo(videoId, apiFetch);
-    return info.url;
+    return (await resolveStreamInfo(videoId, apiFetch)).url;
   }
 
+  // AAC/m4a first (Symphonia can't decode Opus), WebM only as a last resort.
   function pickBestAudio(formats) {
-    if (!formats || !formats.length) return null;
-
-    // Prefer dedicated audio streams
-    const audio = formats.filter(f => f.url && f.mimeType?.startsWith('audio/') && !f.width && !f.height);
-    if (audio.length) {
-      const m4a  = audio.filter(f => f.mimeType.includes('mp4') || f.mimeType.includes('m4a'));
-      const pool = m4a.length ? m4a : audio;
-      pool.sort((a, b) => (b.bitrate || b.averageBitrate || 0) - (a.bitrate || a.averageBitrate || 0));
-      return pool[0]?.url || null;
-    }
-
-    // Fall back to muxed MP4 containers (Audion plays audio directly)
-    const muxed = formats.filter(f => f.url && (f.mimeType?.includes('video/mp4') || f.mimeType?.includes('audio')));
-    if (muxed.length) {
-      muxed.sort((a, b) => (b.audioQuality === 'AUDIO_QUALITY_MEDIUM' ? 1 : 0) - (a.audioQuality === 'AUDIO_QUALITY_MEDIUM' ? 1 : 0));
-      return muxed[0]?.url || null;
-    }
-
-    // Any available plain URL
-    const any = formats.filter(f => f.url);
-    return any[0]?.url || null;
-  }
-
-  function pickBestAudioPiped(streams) {
-    if (!streams.length) return null;
-    const m4a  = streams.filter(s => s.mimeType?.includes('mp4') || s.mimeType?.includes('m4a'));
-    const pool = m4a.length ? m4a : streams;
-    pool.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    return pool[0]?.url || null;
-  }
-
-  function pickBestAudioInvidious(formats) {
-    const audio = formats.filter(f => f.type?.startsWith('audio/') && f.url);
-    if (!audio.length) return null;
-    const m4a  = audio.filter(f => f.type.includes('mp4') || f.type.includes('m4a'));
-    const pool = m4a.length ? m4a : audio;
-    pool.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    return pool[0]?.url || null;
+    const audio = formats.filter(f => f.mimeType?.startsWith('audio/'));
+    const byBitrate = (a, b) => (b.bitrate || b.averageBitrate || 0) - (a.bitrate || a.averageBitrate || 0);
+    const m4a = audio.filter(f => /audio\/mp4/.test(f.mimeType)).sort(byBitrate);
+    if (m4a.length) return m4a[0];
+    const other = audio.filter(f => !/audio\/webm/.test(f.mimeType)).sort(byBitrate);
+    if (other.length) return other[0];
+    const webm = audio.sort(byBitrate);
+    if (webm.length) return webm[0];
+    // Muxed MP4 (itag 18) as a last resort
+    return formats.find(f => /video\/mp4/.test(f.mimeType || '') && f.audioQuality) || null;
   }
 
   // Styles
@@ -2659,8 +2588,6 @@
     },
 
     config: {
-      pipedInstances: [...PIPED_INSTANCES],
-      invidiousInstances: [...INVIDIOUS_INSTANCES],
       preferredQuality: 'best', // 'best' | 'low'
       preferStudioAudio: true, // auto-switch videos to studio audio tracks
     },
@@ -2678,21 +2605,11 @@
       this._wireEvents();
       this._buildPlayerbarButton();
 
-      // Register stream resolver — always returns a blob: URL to avoid CORS.
-      // googlevideo.com does not send Access-Control-Allow-Origin, so direct
-      // <audio src> playback from tauri.localhost is blocked by the browser.
-      // Routing through api.fetchBlob (Rust proxy_fetch_bytes → blob:) bypasses this.
+      // Register stream resolver — returns direct InnerTube URL (played by Rust/native or HTML5).
       if (api.stream?.registerResolver) {
         api.stream.registerResolver(SOURCE_TYPE, async (externalId) => {
           try {
-            const streamUrl = await resolveStream(externalId, (u, o) => this._apiFetch(u, o));
-            if (!streamUrl) return null;
-            // Proxy through Rust → blob: to bypass CORS
-            if (typeof api.fetchBlob === 'function') {
-              const mime = streamUrl.includes('webm') ? 'audio/webm' : 'audio/mp4';
-              return await api.fetchBlob(streamUrl, mime);
-            }
-            return streamUrl;
+            return await resolveStream(externalId, (u, o) => this._apiFetch(u, o));
           } catch (e) {
             console.error(`${PLUGIN_LABEL} resolver:`, e);
             return null;
@@ -2710,26 +2627,21 @@
           description: 'YouTube Music audio stream provider with query resolution and InnerTube streaming.',
           getStream: async (externalId, quality, options) => {
             try {
-              const info = await resolveStreamInfo(externalId, (u, o) => self._apiFetch(u, o));
-              if (!info?.url) return null;
-              const streamUrl = info.url;
-              const isWebm = streamUrl.includes('webm');
-              if (!options?.forDownload && typeof api.fetchBlob === 'function') {
-                try {
-                  const mime = isWebm ? 'audio/webm' : 'audio/mp4';
-                  const blobUrl = await api.fetchBlob(streamUrl, mime);
-                  return { url: streamUrl, headers: info.headers, rawBlobUrl: blobUrl, format: isWebm ? 'webm' : 'm4a', isFullStream: true };
-                } catch (blobErr) {
-                  console.warn(`${PLUGIN_LABEL} fetchBlob failed, returning direct URL:`, blobErr);
-                }
-              }
-              return { url: streamUrl, headers: info.headers, format: isWebm ? 'webm' : 'm4a', isFullStream: true };
+              const info = await resolveStreamInfo(externalId, (u, o) => self._apiFetch(u, o), { force: !!options?.forceRefresh });
+              const isWebm = /webm/.test(info.mimeType);
+              return {
+                url: info.url,
+                headers: info.headers,
+                format: isWebm ? 'webm' : 'm4a',
+                contentLength: info.contentLength || undefined,
+                isFullStream: true,
+              };
             } catch (e) {
               console.warn(`${PLUGIN_LABEL} getStream error:`, e);
               return null;
             }
           },
-          resolveByQuery: async (track, quality) => {
+          resolveByQuery: async (track) => {
             try {
               const queryStr = typeof track === 'string' ? track : `${track.title || ''} ${track.artist || ''}`.trim();
               if (!queryStr) return null;
@@ -2738,14 +2650,8 @@
               const all = sections.flatMap(s => s.items).filter(i => i.videoId);
               if (!all.length) return null;
               const best = all.find(i => i.isSong && !i.isVideo) || all[0];
-              const streamUrl = await resolveStream(best.videoId, (u, o) => self._apiFetch(u, o));
-              if (!streamUrl) return null;
-              if (typeof api.fetchBlob === 'function') {
-                const mime = streamUrl.includes('webm') ? 'audio/webm' : 'audio/mp4';
-                const blobUrl = await api.fetchBlob(streamUrl, mime);
-                return { url: streamUrl, rawBlobUrl: blobUrl, format: mime.includes('webm') ? 'webm' : 'm4a', isFullStream: true };
-              }
-              return { url: streamUrl, format: streamUrl.includes('webm') ? 'webm' : 'mp4', isFullStream: true };
+              const info = await resolveStreamInfo(best.videoId, (u, o) => self._apiFetch(u, o));
+              return { url: info.url, headers: info.headers, format: /webm/.test(info.mimeType) ? 'webm' : 'm4a', isFullStream: true };
             } catch (e) {
               console.warn(`${PLUGIN_LABEL} resolveByQuery error:`, e);
               return null;
@@ -3110,8 +3016,6 @@
         const raw = await this.api.storage?.get?.('ytm_config');
         if (raw) {
           const p = JSON.parse(raw);
-          if (p.pipedInstances?.length) this.config.pipedInstances = p.pipedInstances;
-          if (p.invidiousInstances?.length) this.config.invidiousInstances = p.invidiousInstances;
           if (p.preferredQuality) this.config.preferredQuality = p.preferredQuality;
           if (typeof p.preferStudioAudio === 'boolean') this.config.preferStudioAudio = p.preferStudioAudio;
         }
@@ -3376,43 +3280,16 @@
         <p class="ytm-field-hint" style="margin-top:4px;">When playing music videos or video links, automatically resolves to the studio album recording to avoid video dialogue, silence, and sound effects.</p>
 
         <hr class="ytm-divider">
-
-        <p class="ytm-field-label">Piped API Instances</p>
-        <p class="ytm-field-hint">Used as stream fallback when InnerTube returns ciphered URLs. Enter full base URLs.</p>
-        <div id="ytm-piped-list"></div>
-        <button class="ytm-add-btn" id="ytm-add-piped">+ Add Piped instance</button>
-
-        <hr class="ytm-divider">
-
-        <p class="ytm-field-label">Invidious Instances</p>
-        <p class="ytm-field-hint">Secondary stream fallback after Piped.</p>
-        <div id="ytm-inv-list"></div>
-        <button class="ytm-add-btn" id="ytm-add-inv">+ Add Invidious instance</button>
-
-        <hr class="ytm-divider">
         <p class="ytm-field-hint" style="text-align:center;">
-          Streams via YouTube InnerTube (ANDROID_TESTSUITE/TV_EMBEDDED clients) + Piped + Invidious fallback.<br>
+          Streams directly via YouTube InnerTube clients (ANDROID_VR, ANDROID_MUSIC, TV_EMBEDDED, IOS, ANDROID).<br>
           No API key needed. Data from YouTube Music (music.youtube.com).
         </p>
 
         <button class="ytm-save-btn" id="ytm-settings-save">Save Settings</button>
       `;
 
-      this._renderInstanceList('ytm-piped-list', this.config.pipedInstances);
-      this._renderInstanceList('ytm-inv-list', this.config.invidiousInstances);
-
-      document.getElementById('ytm-add-piped').onclick = () => {
-        this.config.pipedInstances.push('');
-        this._renderInstanceList('ytm-piped-list', this.config.pipedInstances);
-      };
-      document.getElementById('ytm-add-inv').onclick = () => {
-        this.config.invidiousInstances.push('');
-        this._renderInstanceList('ytm-inv-list', this.config.invidiousInstances);
-      };
       document.getElementById('ytm-settings-save').onclick = async () => {
         this.config.preferStudioAudio = document.getElementById('ytm-prefer-studio')?.checked ?? true;
-        this.config.pipedInstances = [...document.querySelectorAll('#ytm-piped-list .ytm-text-input')].map(el => el.value.trim()).filter(Boolean);
-        this.config.invidiousInstances = [...document.querySelectorAll('#ytm-inv-list .ytm-text-input')].map(el => el.value.trim()).filter(Boolean);
         await this._saveConfig();
         document.getElementById('ytm-settings')?.classList.remove('open');
         this._toast('Settings saved');
@@ -5321,23 +5198,6 @@
       this._setContent(wrap);
     },
 
-    _renderInstanceList(containerId, arr) {
-      const el = document.getElementById(containerId);
-      if (!el) return;
-      el.innerHTML = arr.map((url, i) => `
-        <div class="ytm-instance-row">
-          <input class="ytm-text-input" type="url" value="${esc(url)}" placeholder="https://…">
-          <button class="ytm-remove-btn" data-idx="${i}">✕</button>
-        </div>
-      `).join('');
-      el.querySelectorAll('.ytm-remove-btn').forEach(btn => {
-        btn.onclick = () => {
-          arr.splice(parseInt(btn.dataset.idx), 1);
-          this._renderInstanceList(containerId, arr);
-        };
-      });
-    },
-
     // Events
 
     _wireEvents() {
@@ -6583,19 +6443,9 @@
       this._toast(`Loading "${targetTrack.title}"…`);
 
       try {
-        // Resolve stream and proxy through Rust → blob: URL to bypass CORS.
-        const rawStreamUrl = await resolveStream(targetTrack.videoId, (u, o) => this._apiFetch(u, o));
-        if (!rawStreamUrl) throw new Error('Stream resolution returned null');
-
-        let finalUrl = rawStreamUrl;
-        if (typeof this.api.fetchBlob === 'function') {
-          try {
-            const mime = rawStreamUrl.includes('webm') ? 'audio/webm' : 'audio/mp4';
-            finalUrl = await this.api.fetchBlob(rawStreamUrl, mime);
-          } catch (blobErr) {
-            console.warn(`${PLUGIN_LABEL} fetchBlob failed, using raw URL:`, blobErr);
-          }
-        }
+        // Resolve direct InnerTube stream URL (played by Rust/native or HTML5).
+        const info = await resolveStreamInfo(targetTrack.videoId, (u, o) => this._apiFetch(u, o));
+        const finalUrl = info.url;
 
         const exactDuration = targetTrack.duration || videoDurationCache.get(targetTrack.videoId) || null;
 

@@ -27,16 +27,32 @@
   };
 
   // Stream resolution backends (InnerTube players)
-  // TVHTML5 & WEB_REMIX support SAPISIDHASH cookie auth; ANDROID_VR / IOS / ANDROID are anonymous fallbacks.
+  // TVHTML5 supports OAuth Bearer & SAPISIDHASH cookie auth; WEB_REMIX supports SAPISIDHASH cookie auth;
+  // TVHTML5_SIMPLY_EMBEDDED_PLAYER, WEB_EMBEDDED_PLAYER, ANDROID_VR, IOS, ANDROID are anonymous fallbacks.
   const STREAM_CONTEXTS = [
     {
       label: 'tv',
       key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
       clientId: '7',
       supportsAuth: true,
+      supportsOAuth: true,
       needsSts: true,
+      sendVisitorData: false,
       origin: 'https://www.youtube.com',
       context: { client: { clientName: 'TVHTML5', clientVersion: '7.20250212.14.00', hl: 'en', gl: 'US' } },
+      userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    },
+    {
+      label: 'tv_embedded',
+      key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
+      clientId: '85',
+      supportsAuth: false,
+      supportsOAuth: true,
+      needsSts: true,
+      isEmbedded: true,
+      sendVisitorData: false,
+      origin: 'https://www.youtube.com',
+      context: { client: { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0', hl: 'en', gl: 'US' } },
       userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
     },
     {
@@ -45,8 +61,21 @@
       clientId: '67',
       supportsAuth: true,
       needsSts: true,
+      sendVisitorData: true,
       origin: 'https://music.youtube.com',
       context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250212.01.00', hl: 'en', gl: 'US' } },
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+    },
+    {
+      label: 'web_embedded',
+      key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
+      clientId: '56',
+      supportsAuth: false,
+      needsSts: true,
+      isEmbedded: true,
+      sendVisitorData: false,
+      origin: 'https://www.youtube.com',
+      context: { client: { clientName: 'WEB_EMBEDDED_PLAYER', clientVersion: '1.20250212.01.00', hl: 'en', gl: 'US' } },
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
     },
     {
@@ -54,6 +83,7 @@
       key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
       clientId: '28',
       supportsAuth: false,
+      sendVisitorData: false,
       context: { client: { clientName: 'ANDROID_VR', clientVersion: '1.61.48', deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '14', hl: 'en', gl: 'US' } },
       userAgent: 'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 14; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip',
     },
@@ -62,6 +92,7 @@
       key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
       clientId: '5',
       supportsAuth: false,
+      sendVisitorData: false,
       allowHlsFallback: true,
       context: { client: { clientName: 'IOS', clientVersion: '21.26.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', hl: 'en', gl: 'US' } },
       userAgent: 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X; en_US)',
@@ -71,6 +102,7 @@
       key:   'AIzaSyA8eiZmM1fadkCPco2mFCOFqNTKFz7a_WA',
       clientId: '3',
       supportsAuth: false,
+      sendVisitorData: false,
       context: { client: { clientName: 'ANDROID', clientVersion: '21.26.364', androidSdkVersion: 30, osName: 'Android', osVersion: '11', hl: 'en', gl: 'US' } },
       userAgent: 'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip',
     },
@@ -1786,18 +1818,26 @@
   const streamCache = new Map(); // videoId -> { info, exp }
   const STREAM_TTL_MS = 20 * 60 * 1000; // googlevideo URLs last hours; refresh early
 
-  async function requestPlayer(ctx, videoId, visitorData, apiFetch, { cookie = '', sts = null } = {}) {
+  async function requestPlayer(ctx, videoId, visitorData, apiFetch, { cookie = '', oauthToken = '', sts = null } = {}) {
     const url = `https://www.youtube.com/youtubei/v1/player?key=${ctx.key}&prettyPrint=false`;
-    const client = visitorData ? { ...ctx.context.client, visitorData } : ctx.context.client;
+    const useVisitorData = Boolean(ctx.sendVisitorData && visitorData);
+    const client = useVisitorData ? { ...ctx.context.client, visitorData } : ctx.context.client;
     const headers = {
       'Content-Type': 'application/json',
       'X-YouTube-Client-Name': ctx.clientId,
       'X-YouTube-Client-Version': ctx.context.client.clientVersion,
-      ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+      ...(useVisitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
       ...(ctx.userAgent ? { 'User-Agent': ctx.userAgent } : {}),
     };
 
-    if (ctx.supportsAuth && cookie) {
+    if (ctx.supportsOAuth && oauthToken) {
+      headers['Authorization'] = `Bearer ${oauthToken}`;
+      headers['X-Goog-AuthUser'] = '0';
+      if (ctx.origin) {
+        headers['Origin'] = ctx.origin;
+        headers['X-Origin'] = ctx.origin;
+      }
+    } else if (ctx.supportsAuth && cookie) {
       const origin = ctx.origin || 'https://music.youtube.com';
       const authHeader = await buildSapisidAuthHeader(cookie, origin);
       headers['Cookie'] = cookie;
@@ -1807,12 +1847,17 @@
       if (authHeader) headers['Authorization'] = authHeader;
     }
 
+    const contentPlaybackContext = {
+      ...(ctx.needsSts && sts ? { signatureTimestamp: sts } : {}),
+      ...(ctx.isEmbedded ? { thirdParty: { embedUrl: 'https://www.youtube.com/' } } : {}),
+    };
+
     const body = {
       context: { ...ctx.context, client },
       videoId,
       contentCheckOk: true,
       racyCheckOk: true,
-      ...(ctx.needsSts && sts ? { playbackContext: { contentPlaybackContext: { signatureTimestamp: sts } } } : {}),
+      ...(Object.keys(contentPlaybackContext).length > 0 ? { playbackContext: { contentPlaybackContext } } : {}),
     };
 
     const res = await fetchWithTimeout(apiFetch, url, {
@@ -1824,23 +1869,30 @@
     return res.json();
   }
 
-  async function resolveStreamInfo(videoId, apiFetch, { force = false, cookie = '' } = {}) {
+  async function resolveStreamInfo(videoId, apiFetch, { force = false, cookie = '', getOAuthToken = null, onAuthRequired = null } = {}) {
     if (!force) {
       const hit = streamCache.get(videoId);
       if (hit && hit.exp > Date.now()) return hit.info;
+    } else {
+      lastWorkingContextLabel = null;
+      resetVisitorData();
     }
 
     const visitorData = await getVisitorData(apiFetch);
     const hasCookie = Boolean(cookie && cookie.trim());
-    const baseContexts = hasCookie
-      ? [
-          ...STREAM_CONTEXTS.filter(c => c.supportsAuth),
-          ...STREAM_CONTEXTS.filter(c => !c.supportsAuth),
-        ]
-      : [
-          ...STREAM_CONTEXTS.filter(c => c.label === 'android_vr'),
-          ...STREAM_CONTEXTS.filter(c => c.label !== 'android_vr'),
-        ];
+    let oauthToken = getOAuthToken ? await getOAuthToken() : '';
+    const hasOAuth = Boolean(oauthToken);
+
+    const priorityContexts = [];
+    if (hasOAuth) priorityContexts.push(...STREAM_CONTEXTS.filter(c => c.supportsOAuth));
+    if (hasCookie) priorityContexts.push(...STREAM_CONTEXTS.filter(c => c.supportsAuth && !priorityContexts.includes(c)));
+
+    const fallbackOrder = ['android_vr', 'tv_embedded', 'web_embedded', 'ios', 'android', 'tv', 'web_remix'];
+    const remainingContexts = fallbackOrder
+      .map(lbl => STREAM_CONTEXTS.find(c => c.label === lbl))
+      .filter(c => c && !priorityContexts.includes(c));
+
+    const baseContexts = [...priorityContexts, ...remainingContexts];
 
     const ordered = lastWorkingContextLabel
       ? [
@@ -1857,11 +1909,15 @@
       try {
         const data = await requestPlayer(ctx, videoId, visitorData, apiFetch, {
           cookie: hasCookie ? cookie.trim() : '',
+          oauthToken: ctx.supportsOAuth ? oauthToken : '',
           sts,
         });
         const status = data?.playabilityStatus?.status;
         if (status && status !== 'OK') {
-          if (status === 'LOGIN_REQUIRED') sawLoginRequired = true;
+          if (status === 'LOGIN_REQUIRED') {
+            sawLoginRequired = true;
+            if (ctx.sendVisitorData) resetVisitorData();
+          }
           errors.push(`${ctx.label}: ${status} ${data?.playabilityStatus?.reason || ''}`.trim());
           continue;
         }
@@ -1913,9 +1969,14 @@
     }
 
     lastWorkingContextLabel = null;
-    if (sawLoginRequired) resetVisitorData();
-    const authHint = sawLoginRequired && !hasCookie
-      ? '\nHint: YouTube requested sign-in. Add your YouTube Music cookie in Plugin Settings.'
+    if (sawLoginRequired) {
+      resetVisitorData();
+      if (!hasCookie && !hasOAuth && typeof onAuthRequired === 'function') {
+        try { onAuthRequired(); } catch (_) {}
+      }
+    }
+    const authHint = sawLoginRequired && !hasCookie && !hasOAuth
+      ? '\nHint: YouTube requested sign-in. Sign in with YouTube or add a cookie in Plugin Settings.'
       : '';
     throw new Error(`No stream resolved for ${videoId}\n${errors.join('\n')}${authHint}`);
   }
@@ -2783,6 +2844,7 @@
       preferredQuality: 'best', // 'best' | 'low'
       preferStudioAudio: true, // auto-switch videos to studio audio tracks
       cookie: '', // optional music.youtube.com Cookie header for LOGIN_REQUIRED / age-restricted tracks
+      oauth: null, // { accessToken, refreshToken, expiresAt, clientId, clientSecret }
     },
 
     // Init
@@ -2802,7 +2864,11 @@
       if (api.stream?.registerResolver) {
         api.stream.registerResolver(SOURCE_TYPE, async (externalId) => {
           try {
-            return await resolveStream(externalId, (u, o) => this._apiFetch(u, o), { cookie: this.config.cookie });
+            return await resolveStream(externalId, (u, o) => this._apiFetch(u, o), {
+              cookie: this.config.cookie,
+              getOAuthToken: () => this._getValidOAuthToken(),
+              onAuthRequired: () => this._notifyAuthRequired(),
+            });
           } catch (e) {
             console.error(`${PLUGIN_LABEL} resolver:`, e);
             return null;
@@ -2823,6 +2889,8 @@
               const info = await resolveStreamInfo(externalId, (u, o) => self._apiFetch(u, o), {
                 force: !!options?.forceRefresh,
                 cookie: self.config.cookie,
+                getOAuthToken: () => self._getValidOAuthToken(),
+                onAuthRequired: () => self._notifyAuthRequired(),
               });
               const isWebm = /webm/.test(info.mimeType);
               return {
@@ -2848,6 +2916,8 @@
               const best = all.find(i => i.isSong && !i.isVideo) || all[0];
               const info = await resolveStreamInfo(best.videoId, (u, o) => self._apiFetch(u, o), {
                 cookie: self.config.cookie,
+                getOAuthToken: () => self._getValidOAuthToken(),
+                onAuthRequired: () => self._notifyAuthRequired(),
               });
               return { url: info.url, headers: info.headers, format: /webm/.test(info.mimeType) ? 'webm' : 'm4a', isFullStream: true };
             } catch (e) {
@@ -3217,12 +3287,200 @@
           if (p.preferredQuality) this.config.preferredQuality = p.preferredQuality;
           if (typeof p.preferStudioAudio === 'boolean') this.config.preferStudioAudio = p.preferStudioAudio;
           if (typeof p.cookie === 'string') this.config.cookie = p.cookie;
+          if (p.oauth && typeof p.oauth === 'object') this.config.oauth = p.oauth;
         }
       } catch (e) { /* ignore */ }
     },
 
     async _saveConfig() {
       await this.api.storage?.set?.('ytm_config', JSON.stringify(this.config));
+    },
+
+    _oauthRefreshPromise: null,
+    _oauthPollTimer: null,
+    _oauthPending: null, // { userCode, verificationUrl, deviceCode, expiresAt, interval, clientId, clientSecret }
+
+    async _getTvOAuthCredentials() {
+      const fallback = {
+        clientId: '861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com',
+        clientSecret: 'SboVhoG9s0rNafixCSGGKXAT',
+      };
+      try {
+        const res = await this._apiFetch('https://www.youtube.com/tv', {
+          headers: { 'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version' },
+        });
+        if (res.ok) {
+          const html = await res.text();
+          const m = html.match(/clientId:"([^"]+\.apps\.googleusercontent\.com)",u:"([^"]+)"/);
+          if (m) return { clientId: m[1], clientSecret: m[2] };
+        }
+      } catch (_) {}
+      return fallback;
+    },
+
+    async _getValidOAuthToken() {
+      const oauth = this.config.oauth;
+      if (!oauth?.refreshToken) return '';
+      if (oauth.accessToken && oauth.expiresAt && Date.now() < oauth.expiresAt) {
+        return oauth.accessToken;
+      }
+      if (this._oauthRefreshPromise) return this._oauthRefreshPromise;
+
+      this._oauthRefreshPromise = (async () => {
+        try {
+          const creds = (oauth.clientId && oauth.clientSecret)
+            ? { clientId: oauth.clientId, clientSecret: oauth.clientSecret }
+            : await this._getTvOAuthCredentials();
+          const res = await this._apiFetch('https://www.youtube.com/o/oauth2/token', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+            },
+            body: JSON.stringify({
+              client_id: creds.clientId,
+              client_secret: creds.clientSecret,
+              refresh_token: oauth.refreshToken,
+              grant_type: 'refresh_token',
+            }),
+          });
+          if (!res.ok) {
+            if (res.status === 400 || res.status === 401) {
+              console.warn(`${PLUGIN_LABEL} OAuth refresh rejected (${res.status}), clearing session`);
+              this.config.oauth = null;
+              await this._saveConfig();
+            }
+            return '';
+          }
+          const data = await res.json();
+          if (data?.access_token) {
+            this.config.oauth = {
+              ...oauth,
+              clientId: creds.clientId,
+              clientSecret: creds.clientSecret,
+              accessToken: data.access_token,
+              expiresAt: Date.now() + ((Number(data.expires_in) || 3600) - 60) * 1000,
+            };
+            await this._saveConfig();
+            return data.access_token;
+          }
+        } catch (e) {
+          console.warn(`${PLUGIN_LABEL} OAuth refresh failed:`, e);
+        } finally {
+          this._oauthRefreshPromise = null;
+        }
+        return '';
+      })();
+
+      return this._oauthRefreshPromise;
+    },
+
+    _cancelTvOAuth() {
+      if (this._oauthPollTimer) {
+        clearTimeout(this._oauthPollTimer);
+        this._oauthPollTimer = null;
+      }
+      this._oauthPending = null;
+    },
+
+    async _startTvOAuth() {
+      this._cancelTvOAuth();
+      const creds = await this._getTvOAuthCredentials();
+      const res = await this._apiFetch('https://www.youtube.com/o/oauth2/device/code', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+        },
+        body: JSON.stringify({
+          client_id: creds.clientId,
+          scope: 'http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content',
+        }),
+      });
+      if (!res.ok) throw new Error(`Device code request failed (HTTP ${res.status})`);
+      const data = await res.json();
+      if (!data?.device_code || !data?.user_code) {
+        throw new Error(data?.error_description || 'Invalid device code response');
+      }
+
+      this._oauthPending = {
+        userCode: data.user_code,
+        verificationUrl: data.verification_url || 'https://www.google.com/device',
+        deviceCode: data.device_code,
+        expiresAt: Date.now() + (Number(data.expires_in) || 1800) * 1000,
+        interval: Math.max(5, Number(data.interval) || 5),
+        clientId: creds.clientId,
+        clientSecret: creds.clientSecret,
+      };
+      this._buildSettingsBody();
+      this._scheduleTvOAuthPoll();
+    },
+
+    _scheduleTvOAuthPoll() {
+      const pending = this._oauthPending;
+      if (!pending) return;
+      if (Date.now() >= pending.expiresAt) {
+        this._cancelTvOAuth();
+        this._toast('YouTube sign-in code expired. Please try again.');
+        this._buildSettingsBody();
+        return;
+      }
+      this._oauthPollTimer = setTimeout(async () => {
+        if (!this._oauthPending) return;
+        try {
+          const res = await this._apiFetch('https://www.youtube.com/o/oauth2/token', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+            },
+            body: JSON.stringify({
+              client_id: pending.clientId,
+              client_secret: pending.clientSecret,
+              code: pending.deviceCode,
+              grant_type: 'http://oauth.net/grant_type/device/1.0',
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data?.access_token && data?.refresh_token) {
+            this._cancelTvOAuth();
+            this.config.oauth = {
+              accessToken: data.access_token,
+              refreshToken: data.refresh_token,
+              expiresAt: Date.now() + ((Number(data.expires_in) || 3600) - 60) * 1000,
+              clientId: pending.clientId,
+              clientSecret: pending.clientSecret,
+            };
+            streamCache.clear();
+            lastWorkingContextLabel = null;
+            await this._saveConfig();
+            const banner = document.getElementById('ytm-auth-banner');
+            if (banner) banner.style.display = 'none';
+            this._toast('Signed in to YouTube!');
+            this._buildSettingsBody();
+            return;
+          }
+          if (data?.error === 'slow_down') {
+            pending.interval += 5;
+          } else if (data?.error && data.error !== 'authorization_pending') {
+            this._cancelTvOAuth();
+            this._toast(`YouTube sign-in failed: ${data.error_description || data.error}`);
+            this._buildSettingsBody();
+            return;
+          }
+        } catch (_) { /* transient network error; keep polling */ }
+        this._scheduleTvOAuthPoll();
+      }, pending.interval * 1000);
+    },
+
+    async _signOutOAuth() {
+      this._cancelTvOAuth();
+      this.config.oauth = null;
+      streamCache.clear();
+      lastWorkingContextLabel = null;
+      await this._saveConfig();
+      this._toast('Signed out of YouTube');
+      this._buildSettingsBody();
     },
 
     async _fetchLibraryIds() {
@@ -3462,13 +3720,97 @@
         </div>
 
         <div class="ytm-content" id="ytm-content" role="region" aria-label="Content"></div>
+        <div id="ytm-auth-banner" class="hidden" style="display:none;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:rgba(255,0,51,0.14);border-top:1px solid rgba(255,0,51,0.35);font-size:12px;color:#fff;">
+          <span>YouTube requested sign-in (bot check). Sign in with YouTube to fix playback.</span>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button type="button" id="ytm-auth-banner-fix" style="padding:5px 10px;border:none;border-radius:4px;background:var(--ytm-red,#ff0033);color:#fff;font-size:11px;font-weight:700;cursor:pointer;">Fix in Settings</button>
+            <button type="button" id="ytm-auth-banner-dismiss" class="ytm-icon-btn" title="Dismiss" aria-label="Dismiss" style="padding:2px 6px;">${ICON.close}</button>
+          </div>
+        </div>
       `;
       document.body.appendChild(panel);
+    },
+
+    _lastAuthPromptAt: 0,
+
+    _notifyAuthRequired() {
+      const now = Date.now();
+      const banner = document.getElementById('ytm-auth-banner');
+      if (banner) {
+        banner.classList.remove('hidden');
+        banner.style.display = 'flex';
+        const fixBtn = document.getElementById('ytm-auth-banner-fix');
+        if (fixBtn) {
+          fixBtn.onclick = () => {
+            banner.style.display = 'none';
+            this._buildSettingsBody();
+            document.getElementById('ytm-settings')?.classList.add('open');
+          };
+        }
+        const dismissBtn = document.getElementById('ytm-auth-banner-dismiss');
+        if (dismissBtn) {
+          dismissBtn.onclick = () => { banner.style.display = 'none'; };
+        }
+      }
+      if (now - this._lastAuthPromptAt > 45000) {
+        this._lastAuthPromptAt = now;
+        this._toast('YouTube bot-check (LOGIN_REQUIRED). Open YouTube Music → Settings to sign in.');
+      }
     },
 
     _buildSettingsBody() {
       const body = document.getElementById('ytm-settings-body');
       if (!body) return;
+
+      const isOAuthSignedIn = Boolean(this.config.oauth?.refreshToken);
+      const hasSapisid = Boolean(extractSapisid(this.config.cookie));
+      const hasCookie = Boolean(this.config.cookie && this.config.cookie.trim());
+      const pending = this._oauthPending;
+
+      const accountStatusText = isOAuthSignedIn
+        ? 'Signed in (YouTube TV OAuth active)'
+        : hasSapisid
+          ? 'Signed in (SAPISID cookie active)'
+          : hasCookie
+            ? 'Cookie saved, but missing SAPISID / __Secure-3PAPISID'
+            : 'Not signed in (Anonymous mode)';
+      const accountStatusColor = (isOAuthSignedIn || hasSapisid)
+        ? '#1db954'
+        : hasCookie
+          ? '#f59e0b'
+          : 'var(--text-subdued,#8e8e8e)';
+
+      const oauthSectionHtml = pending
+        ? `
+          <div style="margin-top:8px;padding:12px;border-radius:6px;background:var(--bg-surface,#282828);border:1px solid var(--border-color,#404040);">
+            <div style="font-size:12px;color:var(--text-secondary,#c8c8c8);margin-bottom:8px;">
+              1. Open <a href="${esc(pending.verificationUrl)}" target="_blank" rel="noopener noreferrer" style="color:#3ea6ff;text-decoration:underline;">${esc(pending.verificationUrl)}</a> and sign in.<br>
+              2. Enter this code to authorize Audion:
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+              <code id="ytm-oauth-code" style="font-size:18px;font-weight:700;letter-spacing:2px;padding:6px 12px;background:#121212;border-radius:4px;color:#fff;user-select:all;">${esc(pending.userCode)}</code>
+              <button type="button" class="ytm-add-btn" id="ytm-oauth-copy" style="width:auto;margin-top:0;">Copy Code</button>
+              <button type="button" class="ytm-add-btn" id="ytm-oauth-open" style="width:auto;margin-top:0;">Open Link</button>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span style="font-size:11px;color:var(--text-subdued,#8e8e8e);">Waiting for approval…</span>
+              <button type="button" class="ytm-add-btn" id="ytm-oauth-cancel" style="width:auto;margin-top:0;">Cancel</button>
+            </div>
+          </div>
+        `
+        : isOAuthSignedIn
+          ? `
+            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+              <button type="button" class="ytm-add-btn" id="ytm-test-auth" style="flex:1;margin-top:0;">Test Connection</button>
+              <button type="button" class="ytm-add-btn" id="ytm-oauth-signout" style="flex:1;margin-top:0;border-color:rgba(241,94,108,0.5);color:#f15e6c;">Sign Out</button>
+            </div>
+          `
+          : `
+            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+              <button type="button" class="ytm-save-btn" id="ytm-oauth-signin" style="flex:1;margin-top:0;">Sign in with YouTube</button>
+              <button type="button" class="ytm-add-btn" id="ytm-test-auth" style="flex:1;margin-top:0;">Test Connection</button>
+            </div>
+          `;
 
       body.innerHTML = `
         <p class="ytm-field-label">Audio & Music Preference</p>
@@ -3480,28 +3822,117 @@
 
         <hr class="ytm-divider">
 
-        <p class="ytm-field-label">YouTube Account Cookie (Optional — Fixes LOGIN_REQUIRED)</p>
-        <p class="ytm-field-hint">
-          Paste your <code>music.youtube.com</code> <code>Cookie</code> header (must include <code>SAPISID</code> or <code>__Secure-3PAPISID</code>) to bypass bot-checks and play age-restricted tracks. Stored locally on this device only.
-        </p>
-        <textarea id="ytm-cookie" class="ytm-text-input" rows="3" placeholder="SAPISID=...; __Secure-3PAPISID=...; ..." style="width:100%;font-family:monospace;font-size:11px;resize:vertical;margin-top:6px;">${esc(this.config.cookie || '')}</textarea>
-        <div style="display:flex;gap:8px;margin-top:6px;">
-          <button type="button" class="ytm-add-btn" id="ytm-clear-cookie" style="margin-top:0;">Clear Cookie</button>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <p class="ytm-field-label" style="margin:0;">YouTube Account (Fixes LOGIN_REQUIRED)</p>
+          <span id="ytm-cookie-status" style="font-size:11px;font-weight:600;color:${accountStatusColor};">${accountStatusText}</span>
         </div>
+        <p class="ytm-field-hint" style="margin-top:6px;">
+          Sign in with your YouTube account to bypass bot-checks and play age-restricted tracks. Stored locally on this device only.
+        </p>
+        ${oauthSectionHtml}
+        <p id="ytm-test-result" class="ytm-field-hint" style="margin-top:6px;display:none;"></p>
+
+        <details style="margin-top:12px;" ${hasCookie ? 'open' : ''}>
+          <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--text-secondary,#c8c8c8);user-select:none;">Advanced: Manual Cookie Fallback</summary>
+          <p class="ytm-field-hint" style="margin-top:6px;">
+            Optional: paste your <code>music.youtube.com</code> <code>Cookie</code> header (must include <code>SAPISID</code> or <code>__Secure-3PAPISID</code>).
+          </p>
+          <textarea id="ytm-cookie" class="ytm-text-input" rows="3" placeholder="SAPISID=...; __Secure-3PAPISID=...; ..." style="width:100%;font-family:monospace;font-size:11px;resize:vertical;margin-top:4px;">${esc(this.config.cookie || '')}</textarea>
+          <div style="display:flex;gap:8px;margin-top:6px;">
+            <button type="button" class="ytm-add-btn" id="ytm-clear-cookie" style="margin-top:0;">Clear Cookie</button>
+          </div>
+        </details>
 
         <hr class="ytm-divider">
         <p class="ytm-field-hint" style="text-align:center;">
-          Streams directly via YouTube InnerTube clients (TVHTML5, WEB_REMIX, ANDROID_VR, IOS, ANDROID).<br>
+          Streams directly via YouTube InnerTube clients (TVHTML5, TVHTML5_SIMPLY_EMBEDDED_PLAYER, WEB_REMIX, WEB_EMBEDDED_PLAYER, ANDROID_VR, IOS, ANDROID).<br>
           No API key needed. Data from YouTube Music (music.youtube.com).
         </p>
 
         <button class="ytm-save-btn" id="ytm-settings-save">Save Settings</button>
       `;
 
+      const signinBtn = document.getElementById('ytm-oauth-signin');
+      if (signinBtn) {
+        signinBtn.onclick = async () => {
+          signinBtn.disabled = true;
+          signinBtn.textContent = 'Starting sign-in…';
+          try {
+            await this._startTvOAuth();
+          } catch (err) {
+            this._toast(`Sign-in error: ${err.message}`);
+            signinBtn.disabled = false;
+            signinBtn.textContent = 'Sign in with YouTube';
+          }
+        };
+      }
+
+      const signoutBtn = document.getElementById('ytm-oauth-signout');
+      if (signoutBtn) {
+        signoutBtn.onclick = () => this._signOutOAuth();
+      }
+
+      const copyBtn = document.getElementById('ytm-oauth-copy');
+      if (copyBtn && pending) {
+        copyBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(pending.userCode);
+            this._toast('Code copied');
+          } catch (_) {
+            this._toast('Select and copy the code manually');
+          }
+        };
+      }
+
+      const openBtn = document.getElementById('ytm-oauth-open');
+      if (openBtn && pending) {
+        openBtn.onclick = () => {
+          window.open(pending.verificationUrl, '_blank', 'noopener,noreferrer');
+        };
+      }
+
+      const cancelBtn = document.getElementById('ytm-oauth-cancel');
+      if (cancelBtn) {
+        cancelBtn.onclick = () => {
+          this._cancelTvOAuth();
+          this._buildSettingsBody();
+        };
+      }
+
       document.getElementById('ytm-clear-cookie').onclick = () => {
         const el = document.getElementById('ytm-cookie');
         if (el) el.value = '';
       };
+
+      const testBtn = document.getElementById('ytm-test-auth');
+      if (testBtn) {
+        testBtn.onclick = async () => {
+          const resEl = document.getElementById('ytm-test-result');
+          const cookieVal = (document.getElementById('ytm-cookie')?.value || '').trim();
+          testBtn.disabled = true;
+          testBtn.textContent = 'Testing…';
+          if (resEl) { resEl.style.display = 'block'; resEl.style.color = 'var(--text-secondary,#c8c8c8)'; resEl.textContent = 'Testing InnerTube stream resolution…'; }
+          try {
+            const info = await resolveStreamInfo('dQw4w9WgXcQ', (u, o) => this._apiFetch(u, o), {
+              force: true,
+              cookie: cookieVal,
+              getOAuthToken: () => this._getValidOAuthToken(),
+            });
+            if (resEl) {
+              resEl.style.color = '#1db954';
+              resEl.textContent = `Success via ${info.client} (${info.mimeType || 'audio'}).`;
+            }
+          } catch (err) {
+            if (resEl) {
+              resEl.style.color = 'var(--error-color,#f15e6c)';
+              resEl.textContent = `Failed: ${err.message}`;
+            }
+          } finally {
+            testBtn.disabled = false;
+            testBtn.textContent = 'Test Connection';
+          }
+        };
+      }
 
       document.getElementById('ytm-settings-save').onclick = async () => {
         this.config.preferStudioAudio = document.getElementById('ytm-prefer-studio')?.checked ?? true;
@@ -3510,6 +3941,10 @@
           this.config.cookie = nextCookie;
           streamCache.clear();
           lastWorkingContextLabel = null;
+        }
+        if (this.config.oauth?.refreshToken || extractSapisid(this.config.cookie)) {
+          const banner = document.getElementById('ytm-auth-banner');
+          if (banner) banner.style.display = 'none';
         }
         await this._saveConfig();
         document.getElementById('ytm-settings')?.classList.remove('open');
@@ -6665,7 +7100,11 @@
 
       try {
         // Resolve direct InnerTube stream URL (played by Rust/native or HTML5).
-        const info = await resolveStreamInfo(targetTrack.videoId, (u, o) => this._apiFetch(u, o), { cookie: this.config.cookie });
+        const info = await resolveStreamInfo(targetTrack.videoId, (u, o) => this._apiFetch(u, o), {
+          cookie: this.config.cookie,
+          getOAuthToken: () => this._getValidOAuthToken(),
+          onAuthRequired: () => this._notifyAuthRequired(),
+        });
         const finalUrl = info.url;
 
         const exactDuration = targetTrack.duration || videoDurationCache.get(targetTrack.videoId) || null;

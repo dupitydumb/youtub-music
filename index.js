@@ -27,20 +27,27 @@
   };
 
   // Stream resolution backends (InnerTube players + fallbacks)
+  // ANDROID_VR is prioritized first because it returns direct un-ciphered URLs without requiring a PO Token.
   const STREAM_CONTEXTS = [
-    {
-      label: 'android',
-      key:   'AIzaSyA8eiZmM1fadkCPco2mFCOFqNTKFz7a_WA',
-      clientId: '3',
-      context: { client: { clientName: 'ANDROID', clientVersion: '21.26.364', androidSdkVersion: 30, osName: 'Android', osVersion: '11', hl: 'en', gl: 'US' } },
-      userAgent: 'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip',
-    },
     {
       label: 'android_vr',
       key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
       clientId: '28',
       context: { client: { clientName: 'ANDROID_VR', clientVersion: '1.60.19', deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '12', hl: 'en', gl: 'US' } },
       userAgent: 'Mozilla/5.0 (Android 12; VR) AppleWebKit/537.36',
+    },
+    {
+      label: 'android_music',
+      key:   'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30',
+      clientId: '21',
+      context: { client: { clientName: 'ANDROID_MUSIC', clientVersion: '7.29.52', androidSdkVersion: 30, osName: 'Android', osVersion: '11', hl: 'en', gl: 'US' } },
+      userAgent: 'com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 11) gzip',
+    },
+    {
+      label: 'tv_embedded',
+      key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
+      clientId: '85',
+      context: { client: { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0', hl: 'en', gl: 'US' }, thirdParty: { embedUrl: 'https://www.youtube.com/' } },
     },
     {
       label: 'ios',
@@ -50,10 +57,11 @@
       userAgent: 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X; en_US)',
     },
     {
-      label: 'tv_embedded',
-      key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
-      clientId: '85',
-      context: { client: { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0', hl: 'en', gl: 'US' }, thirdParty: { embedUrl: 'https://www.youtube.com/' } },
+      label: 'android',
+      key:   'AIzaSyA8eiZmM1fadkCPco2mFCOFqNTKFz7a_WA',
+      clientId: '3',
+      context: { client: { clientName: 'ANDROID', clientVersion: '21.26.364', androidSdkVersion: 30, osName: 'Android', osVersion: '11', hl: 'en', gl: 'US' } },
+      userAgent: 'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip',
     },
   ];
 
@@ -1618,29 +1626,107 @@
   // Stream resolution
 
   const videoDurationCache = new Map();
+  let lastWorkingContextLabel = null;
+  let cachedVisitorData = null;
+  let visitorDataAttempted = false;
 
-  async function resolveStream(videoId, apiFetch) {
+  async function fetchWithTimeout(apiFetch, url, opts = {}, timeoutMs = 4000) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer = null;
+    try {
+      const fetchPromise = apiFetch(url, controller ? { ...opts, signal: controller.signal } : opts);
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          if (controller) controller.abort();
+          reject(new Error(`Request timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+      return await Promise.race([fetchPromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function getVisitorData(apiFetch) {
+    if (cachedVisitorData) return cachedVisitorData;
+    if (visitorDataAttempted) return null;
+    visitorDataAttempted = true;
+    try {
+      const res = await fetchWithTimeout(
+        apiFetch,
+        'https://www.youtube.com/youtubei/v1/visitor_id?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20241127.01.00', hl: 'en', gl: 'US' } },
+          }),
+        },
+        2500,
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const vd = data?.responseContext?.visitorData;
+        if (typeof vd === 'string' && vd.length > 0) {
+          cachedVisitorData = vd;
+          return vd;
+        }
+      }
+    } catch { /* non-fatal */ }
+    return null;
+  }
+
+  async function raceInstances(instances, buildUrl, apiFetch, pickFn, timeoutMs = 4000) {
+    if (!instances || !instances.length) throw new Error('No instances configured');
+    return await Promise.any(
+      instances.map(async (base) => {
+        const url = typeof buildUrl === 'function' ? buildUrl(base) : `${base}${buildUrl}`;
+        const res = await fetchWithTimeout(apiFetch, url, {}, timeoutMs);
+        if (!res.ok) throw new Error(`${base}: HTTP ${res.status}`);
+        const data = await res.json();
+        const streamUrl = pickFn(data);
+        if (!streamUrl) throw new Error(`${base}: No playable audio stream`);
+        return { data, streamUrl, base };
+      }),
+    );
+  }
+
+  async function resolveStreamInfo(videoId, apiFetch) {
     const INNERTUBE_BASE = 'https://www.youtube.com/youtubei/v1';
+    const visitorData = await getVisitorData(apiFetch);
 
-    // InnerTube un-ciphered clients
+    // Try the most recently successful InnerTube client first, then the rest
+    const orderedContexts = lastWorkingContextLabel
+      ? [
+          ...STREAM_CONTEXTS.filter(c => c.label === lastWorkingContextLabel),
+          ...STREAM_CONTEXTS.filter(c => c.label !== lastWorkingContextLabel),
+        ]
+      : STREAM_CONTEXTS;
+
+    // InnerTube un-ciphered clients (4s cap per client so we don't stall on a blocked client)
     let rawStreamUrl = null;
-    for (const ctx of STREAM_CONTEXTS) {
+    let streamHeaders = undefined;
+    for (const ctx of orderedContexts) {
       try {
         const url = `${INNERTUBE_BASE}/player?key=${ctx.key}&prettyPrint=false`;
-        const res = await apiFetch(url, {
+        const clientPayload = visitorData
+          ? { ...ctx.context.client, visitorData }
+          : ctx.context.client;
+        const res = await fetchWithTimeout(apiFetch, url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'X-YouTube-Client-Name': ctx.clientId,
             'X-YouTube-Client-Version': ctx.context.client.clientVersion,
+            ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
             ...(ctx.userAgent ? { 'User-Agent': ctx.userAgent } : {}),
           },
           body: JSON.stringify({
-            context: ctx.context,
+            context: { ...ctx.context, client: clientPayload },
             videoId,
             playbackContext: { contentPlaybackContext: { signatureTimestamp: 19950 } },
           }),
-        });
+        }, 4000);
         if (!res.ok) continue;
         const data = await res.json();
         const status = data?.playabilityStatus?.status;
@@ -1652,8 +1738,12 @@
         const plain = all.filter(f => f.url && !f.signatureCipher && !f.cipher);
         const picked = pickBestAudio(plain);
         if (picked) {
+          lastWorkingContextLabel = ctx.label;
           console.log(`${PLUGIN_LABEL} stream via InnerTube (${ctx.label})`);
           rawStreamUrl = picked;
+          if (ctx.userAgent) {
+            streamHeaders = { 'User-Agent': ctx.userAgent };
+          }
           break;
         }
       } catch (e) {
@@ -1661,28 +1751,29 @@
       }
     }
 
-    // Piped fallback
+    // Piped fallback (raced in parallel with 4s timeout; Invidious removed)
     if (!rawStreamUrl) {
       try {
-        const { data } = await tryInstances(PIPED_INSTANCES, base => `${base}/streams/${videoId}`, apiFetch);
+        const { data, streamUrl } = await raceInstances(
+          PIPED_INSTANCES,
+          base => `${base}/streams/${videoId}`,
+          apiFetch,
+          data => pickBestAudioPiped(data?.audioStreams || []),
+          4000,
+        );
         if (data?.duration > 0) videoDurationCache.set(videoId, data.duration);
-        const u = pickBestAudioPiped(data.audioStreams || []);
-        if (u) { console.log(`${PLUGIN_LABEL} stream via Piped`); rawStreamUrl = u; }
-      } catch (e) { console.warn(`${PLUGIN_LABEL} Piped:`, e.message); }
-    }
-
-    // Invidious fallback
-    if (!rawStreamUrl) {
-      try {
-        const { data } = await tryInstances(INVIDIOUS_INSTANCES, base => `${base}/api/v1/videos/${videoId}?fields=adaptiveFormats`, apiFetch);
-        if (data?.lengthSeconds > 0) videoDurationCache.set(videoId, data.lengthSeconds);
-        const u = pickBestAudioInvidious(data.adaptiveFormats || []);
-        if (u) { console.log(`${PLUGIN_LABEL} stream via Invidious`); rawStreamUrl = u; }
-      } catch (e) { console.warn(`${PLUGIN_LABEL} Invidious:`, e.message); }
+        console.log(`${PLUGIN_LABEL} stream via Piped`);
+        rawStreamUrl = streamUrl;
+      } catch (e) { console.warn(`${PLUGIN_LABEL} Piped:`, e.message || e); }
     }
 
     if (!rawStreamUrl) throw new Error(`No stream resolved for ${videoId}`);
-    return rawStreamUrl;
+    return { url: rawStreamUrl, headers: streamHeaders };
+  }
+
+  async function resolveStream(videoId, apiFetch) {
+    const info = await resolveStreamInfo(videoId, apiFetch);
+    return info.url;
   }
 
   function pickBestAudio(formats) {
@@ -2617,16 +2708,22 @@
           name: 'YouTube Music',
           version: '1.5.0',
           description: 'YouTube Music audio stream provider with query resolution and InnerTube streaming.',
-          getStream: async (externalId, quality) => {
+          getStream: async (externalId, quality, options) => {
             try {
-              const streamUrl = await resolveStream(externalId, (u, o) => self._apiFetch(u, o));
-              if (!streamUrl) return null;
-              if (typeof api.fetchBlob === 'function') {
-                const mime = streamUrl.includes('webm') ? 'audio/webm' : 'audio/mp4';
-                const blobUrl = await api.fetchBlob(streamUrl, mime);
-                return { url: streamUrl, rawBlobUrl: blobUrl, format: mime.includes('webm') ? 'webm' : 'm4a', isFullStream: true };
+              const info = await resolveStreamInfo(externalId, (u, o) => self._apiFetch(u, o));
+              if (!info?.url) return null;
+              const streamUrl = info.url;
+              const isWebm = streamUrl.includes('webm');
+              if (!options?.forDownload && typeof api.fetchBlob === 'function') {
+                try {
+                  const mime = isWebm ? 'audio/webm' : 'audio/mp4';
+                  const blobUrl = await api.fetchBlob(streamUrl, mime);
+                  return { url: streamUrl, headers: info.headers, rawBlobUrl: blobUrl, format: isWebm ? 'webm' : 'm4a', isFullStream: true };
+                } catch (blobErr) {
+                  console.warn(`${PLUGIN_LABEL} fetchBlob failed, returning direct URL:`, blobErr);
+                }
               }
-              return { url: streamUrl, format: streamUrl.includes('webm') ? 'webm' : 'mp4', isFullStream: true };
+              return { url: streamUrl, headers: info.headers, format: isWebm ? 'webm' : 'm4a', isFullStream: true };
             } catch (e) {
               console.warn(`${PLUGIN_LABEL} getStream error:`, e);
               return null;

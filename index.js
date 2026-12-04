@@ -39,20 +39,8 @@
       needsSts: true,
       sendVisitorData: false,
       origin: 'https://www.youtube.com',
-      context: { client: { clientName: 'TVHTML5', clientVersion: '7.20250212.14.00', hl: 'en', gl: 'US' } },
-      userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
-    },
-    {
-      label: 'tv_embedded',
-      key:   'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
-      clientId: '85',
-      supportsAuth: false,
-      supportsOAuth: true,
-      needsSts: true,
-      isEmbedded: true,
-      sendVisitorData: false,
-      origin: 'https://www.youtube.com',
-      context: { client: { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0', hl: 'en', gl: 'US' } },
+      referer: 'https://www.youtube.com/tv',
+      context: { client: { clientName: 'TVHTML5', clientVersion: '7.20261202.16.00', hl: 'en', gl: 'US' } },
       userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
     },
     {
@@ -1716,6 +1704,8 @@
 
   let cachedPlayerDecipher = null;
   let playerDecipherPromise = null;
+  let cachedTvSession = null;
+  let tvSessionPromise = null;
 
   function parseSigOpsFromPlayerJs(js) {
     const stsMatch = js.match(/signatureTimestamp[:=]\s*(\d+)/);
@@ -1777,12 +1767,26 @@
 
     playerDecipherPromise = (async () => {
       try {
+        let playerUrl = null;
         const apiRes = await fetchWithTimeout(apiFetch, 'https://www.youtube.com/iframe_api', {}, 4000);
-        if (!apiRes.ok) return { sts: null, decipherSig: null };
-        const apiText = await apiRes.text();
-        const hashMatch = apiText.match(/\/s\/player\/([a-zA-Z0-9_-]+)\//);
-        if (!hashMatch) return { sts: null, decipherSig: null };
-        const playerUrl = `https://www.youtube.com/s/player/${hashMatch[1]}/player_ias.vflset/en_US/base.js`;
+        if (apiRes.ok) {
+          const apiText = (await apiRes.text()).replace(/\\\//g, '/');
+          const hashMatch = apiText.match(/\/s\/player\/([a-zA-Z0-9_-]+)\//);
+          if (hashMatch) {
+            playerUrl = `https://www.youtube.com/s/player/${hashMatch[1]}/player_ias.vflset/en_US/base.js`;
+          }
+        }
+        if (!playerUrl) {
+          const tvRes = await fetchWithTimeout(apiFetch, 'https://www.youtube.com/tv', {
+            headers: { 'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version' },
+          }, 4000);
+          if (tvRes.ok) {
+            const tvHtml = (await tvRes.text()).replace(/\\\//g, '/');
+            const tvMatch = tvHtml.match(/(\/s\/player\/[a-zA-Z0-9_-]+\/[^"'\s]+\.js)/);
+            if (tvMatch) playerUrl = `https://www.youtube.com${tvMatch[1]}`;
+          }
+        }
+        if (!playerUrl) return { sts: null, decipherSig: null };
         const jsRes = await fetchWithTimeout(apiFetch, playerUrl, {}, 6000);
         if (!jsRes.ok) return { sts: null, decipherSig: null };
         const js = await jsRes.text();
@@ -1818,9 +1822,46 @@
   const streamCache = new Map(); // videoId -> { info, exp }
   const STREAM_TTL_MS = 20 * 60 * 1000; // googlevideo URLs last hours; refresh early
 
+  async function getTvPlayerSession(apiFetch) {
+    if (cachedTvSession) return cachedTvSession;
+    if (tvSessionPromise) return tvSessionPromise;
+
+    tvSessionPromise = (async () => {
+      try {
+        const tvRes = await fetchWithTimeout(apiFetch, 'https://www.youtube.com/tv', {
+          headers: { 'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version' },
+        }, 5000);
+        if (!tvRes.ok) return { visitorData: null, sts: null, decipherSig: null };
+        const tvHtml = (await tvRes.text()).replace(/\\\//g, '/');
+        const vdMatch = tvHtml.match(/"visitor_data":"([^"]+)"/);
+        const visitorData = vdMatch ? decodeURIComponent(vdMatch[1]) : null;
+        const playerMatch = tvHtml.match(/(\/s\/player\/[a-zA-Z0-9_-]+\/[^"'\s]*tv-player[^"'\s]*\.js)/)
+          || tvHtml.match(/(\/s\/player\/[a-zA-Z0-9_-]+\/[^"'\s]+\.js)/);
+        let sts = null;
+        let decipherSig = null;
+        if (playerMatch) {
+          const jsRes = await fetchWithTimeout(apiFetch, `https://www.youtube.com${playerMatch[1]}`, {}, 6000);
+          if (jsRes.ok) {
+            const parsed = parseSigOpsFromPlayerJs(await jsRes.text());
+            sts = parsed.sts;
+            decipherSig = parsed.decipherSig;
+          }
+        }
+        cachedTvSession = { visitorData, sts, decipherSig };
+        return cachedTvSession;
+      } catch {
+        return { visitorData: null, sts: null, decipherSig: null };
+      } finally {
+        tvSessionPromise = null;
+      }
+    })();
+
+    return tvSessionPromise;
+  }
+
   async function requestPlayer(ctx, videoId, visitorData, apiFetch, { cookie = '', oauthToken = '', sts = null } = {}) {
     const url = `https://www.youtube.com/youtubei/v1/player?key=${ctx.key}&prettyPrint=false`;
-    const useVisitorData = Boolean(ctx.sendVisitorData && visitorData);
+    const useVisitorData = Boolean((ctx.sendVisitorData || ctx.label === 'tv') && visitorData);
     const client = useVisitorData ? { ...ctx.context.client, visitorData } : ctx.context.client;
     const headers = {
       'Content-Type': 'application/json',
@@ -1830,21 +1871,23 @@
       ...(ctx.userAgent ? { 'User-Agent': ctx.userAgent } : {}),
     };
 
-    if (ctx.supportsOAuth && oauthToken) {
-      headers['Authorization'] = `Bearer ${oauthToken}`;
-      headers['X-Goog-AuthUser'] = '0';
-      if (ctx.origin) {
-        headers['Origin'] = ctx.origin;
-        headers['X-Origin'] = ctx.origin;
-      }
-    } else if (ctx.supportsAuth && cookie) {
+    if (ctx.supportsAuth && cookie) {
       const origin = ctx.origin || 'https://music.youtube.com';
       const authHeader = await buildSapisidAuthHeader(cookie, origin);
       headers['Cookie'] = cookie;
       headers['Origin'] = origin;
       headers['X-Origin'] = origin;
       headers['X-Goog-AuthUser'] = '0';
+      if (ctx.referer) headers['Referer'] = ctx.referer;
       if (authHeader) headers['Authorization'] = authHeader;
+    } else if (ctx.supportsOAuth && oauthToken) {
+      headers['Authorization'] = `Bearer ${oauthToken}`;
+      headers['X-Goog-AuthUser'] = '0';
+      if (ctx.origin) {
+        headers['Origin'] = ctx.origin;
+        headers['X-Origin'] = ctx.origin;
+      }
+      if (ctx.referer) headers['Referer'] = ctx.referer;
     }
 
     const contentPlaybackContext = {
@@ -1902,15 +1945,20 @@
       : baseContexts;
 
     const { sts, decipherSig } = await getPlayerDecipherer(apiFetch);
+    const tvSession = (hasOAuth || hasCookie) ? await getTvPlayerSession(apiFetch) : { visitorData: null, sts: null, decipherSig: null };
     const errors = [];
     let sawLoginRequired = false;
 
     for (const ctx of ordered) {
       try {
-        const data = await requestPlayer(ctx, videoId, visitorData, apiFetch, {
+        const isTv = ctx.label === 'tv';
+        const effectiveVisitorData = isTv ? (tvSession.visitorData || visitorData) : visitorData;
+        const effectiveSts = isTv ? (tvSession.sts || sts) : sts;
+        const effectiveDecipher = (isTv && tvSession.decipherSig) ? tvSession.decipherSig : decipherSig;
+        const data = await requestPlayer(ctx, videoId, effectiveVisitorData, apiFetch, {
           cookie: hasCookie ? cookie.trim() : '',
           oauthToken: ctx.supportsOAuth ? oauthToken : '',
-          sts,
+          sts: effectiveSts,
         });
         const status = data?.playabilityStatus?.status;
         if (status && status !== 'OK') {
@@ -1927,7 +1975,7 @@
         const rawFormats = [...(data?.streamingData?.adaptiveFormats || []), ...(data?.streamingData?.formats || [])];
         const resolvedFormats = rawFormats
           .map(f => {
-            const resolvedUrl = decipherFormatUrl(f, decipherSig);
+            const resolvedUrl = decipherFormatUrl(f, effectiveDecipher);
             return resolvedUrl ? { ...f, url: resolvedUrl } : null;
           })
           .filter(Boolean);
@@ -1983,6 +2031,121 @@
 
   async function resolveStream(videoId, apiFetch, opts = {}) {
     return (await resolveStreamInfo(videoId, apiFetch, opts)).url;
+  }
+
+  function parseLengthTextSeconds(text) {
+    if (!text || typeof text !== 'string') return 0;
+    const parts = text.trim().split(':').map(Number);
+    if (parts.some(n => Number.isNaN(n))) return 0;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return 0;
+  }
+
+  function normalizeMatchText(s) {
+    return String(s || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s*\([^)]*\)\s*/g, ' ')
+      .replace(/\s*\[[^\]]*\]\s*/g, ' ')
+      .replace(/\b(ft|feat|featuring)\.?\b.*$/i, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function isTrackCandidateMatch(candidateTitle, candidateArtist, expectedTitle, expectedArtist) {
+    const junkRe = /\b(nightcore|slowed|reverb|sped\s*up|8d|1\s*hour|10\s*hours|karaoke|instrumental|cover|reaction|live|remix|mashup|acoustic|piano|tutorial|parody|teaser|trailer)\b/i;
+    const rawCandTitle = String(candidateTitle || '');
+    const rawExpectedTitle = String(expectedTitle || '');
+    const junkMatch = rawCandTitle.match(junkRe);
+    if (junkMatch && !rawExpectedTitle.toLowerCase().includes(junkMatch[1].toLowerCase())) {
+      return false;
+    }
+
+    const normCandTitle = normalizeMatchText(candidateTitle);
+    const normCandCombined = `${normCandTitle} ${normalizeMatchText(candidateArtist)}`.trim();
+    const normExpTitle = normalizeMatchText(expectedTitle);
+    if (normExpTitle) {
+      if (!normCandTitle.includes(normExpTitle)) {
+        const titleWords = normExpTitle.split(' ').filter(w => w.length >= 2);
+        const wordsToCheck = titleWords.length ? titleWords : normExpTitle.split(' ').filter(Boolean);
+        if (!wordsToCheck.length) return false;
+        const matched = wordsToCheck.filter(w => normCandTitle.includes(w)).length;
+        const minRequired = wordsToCheck.length <= 2 ? wordsToCheck.length : Math.ceil(wordsToCheck.length * 0.75);
+        if (matched < minRequired) return false;
+      }
+    }
+
+    const primaryArtist = String(expectedArtist || '').split(/[,&]|ft\.|feat\./i)[0];
+    const normExpArtist = normalizeMatchText(primaryArtist);
+    if (normExpArtist && normExpArtist !== 'unknown artist') {
+      if (!normCandCombined.includes(normExpArtist)) {
+        const artistWords = normExpArtist.split(' ').filter(w => w.length >= 2);
+        const wordsToCheck = artistWords.length ? artistWords : normExpArtist.split(' ').filter(Boolean);
+        if (wordsToCheck.length) {
+          const matchedArtist = wordsToCheck.filter(w => normCandCombined.includes(w)).length;
+          if (matchedArtist < Math.ceil(wordsToCheck.length * 0.6)) return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  async function searchYouTubeWebFallback(queryStr, apiFetch, { expectedTitle = '', expectedArtist = '', expectedDuration = 0, excludeSet = new Set(), limit = 2 } = {}) {
+    if (!queryStr) return [];
+    const out = [];
+
+    try {
+      const res = await fetchWithTimeout(apiFetch, 'https://www.youtube.com/youtubei/v1/search?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+        },
+        body: JSON.stringify({
+          context: { client: { clientName: 'WEB', clientVersion: '2.20250212.01.00', hl: 'en', gl: 'US' } },
+          query: `${queryStr} lyrics`,
+        }),
+      }, 4500);
+      if (!res.ok) return [];
+      const data = await res.json();
+
+      const stack = [data];
+      while (stack.length && out.length < limit) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (node.videoRenderer?.videoId) {
+          const vr = node.videoRenderer;
+          const id = vr.videoId;
+          if (!excludeSet.has(id)) {
+            const title = (vr.title?.runs?.map(r => r.text).join('') || vr.title?.simpleText || '').trim();
+            const channel = (vr.ownerText?.runs?.map(r => r.text).join('') || vr.longBylineText?.runs?.map(r => r.text).join('') || '').trim();
+            const len = parseLengthTextSeconds(vr.lengthText?.simpleText || '');
+            const okDur = len === 0 || (
+              len >= 30
+              && (len <= 900 || expectedDuration > 600)
+              && (!expectedDuration || Math.abs(len - expectedDuration) <= 45)
+            );
+            const okMatch = isTrackCandidateMatch(title, channel, expectedTitle || queryStr, expectedArtist);
+            if (okDur && okMatch) {
+              excludeSet.add(id);
+              out.push(id);
+            }
+          }
+        }
+        if (Array.isArray(node)) {
+          for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+        } else {
+          for (const k of Object.keys(node)) {
+            if (node[k] && typeof node[k] === 'object') stack.push(node[k]);
+          }
+        }
+      }
+    } catch (_) {}
+    return out;
   }
 
   // AAC/m4a first (Symphonia can't decode Opus), WebM only as a last resort.
@@ -2910,15 +3073,77 @@
               const queryStr = typeof track === 'string' ? track : `${track.title || ''} ${track.artist || ''}`.trim();
               if (!queryStr) return null;
               console.log(`${PLUGIN_LABEL} Resolving full audio stream for query: "${queryStr}"`);
-              const sections = await API.search(queryStr, (u, o) => self._apiFetch(u, o), 'songs');
-              const all = sections.flatMap(s => s.items).filter(i => i.videoId);
-              if (!all.length) return null;
-              const best = all.find(i => i.isSong && !i.isVideo) || all[0];
-              const info = await resolveStreamInfo(best.videoId, (u, o) => self._apiFetch(u, o), {
-                cookie: self.config.cookie,
-                getOAuthToken: () => self._getValidOAuthToken(),
-                onAuthRequired: () => self._notifyAuthRequired(),
-              });
+              const apiFetch = (u, o) => self._apiFetch(u, o);
+              const tried = new Set();
+              const candidates = [];
+
+              const expectedTitle = typeof track === 'object' ? (track?.title || '') : '';
+              const expectedArtist = typeof track === 'object' ? (track?.artist || '') : '';
+              const expectedDuration = typeof track === 'object' ? (Number(track?.duration) || 0) : 0;
+
+              const songSections = await API.search(queryStr, apiFetch, 'songs');
+              const songItems = songSections.flatMap(s => s.items).filter(i => i.videoId);
+              const orderedSongs = [
+                ...songItems.filter(i => i.isSong && !i.isVideo),
+                ...songItems.filter(i => !(i.isSong && !i.isVideo)),
+              ];
+              for (const item of orderedSongs) {
+                if (tried.has(item.videoId) || candidates.length >= 3) continue;
+                if (expectedTitle && !isTrackCandidateMatch(item.title, item.artist, expectedTitle, expectedArtist)) continue;
+                tried.add(item.videoId);
+                candidates.push(item.videoId);
+              }
+
+              let sawAuth = false;
+              const tryIds = async (ids) => {
+                for (const id of ids) {
+                  try {
+                    return await resolveStreamInfo(id, apiFetch, {
+                      cookie: self.config.cookie,
+                      getOAuthToken: () => self._getValidOAuthToken(),
+                      onAuthRequired: () => { sawAuth = true; },
+                    });
+                  } catch (err) {
+                    console.warn(`${PLUGIN_LABEL} resolveByQuery candidate ${id} failed:`, err?.message || err);
+                  }
+                }
+                return null;
+              };
+
+              let info = await tryIds(candidates);
+              if (!info) {
+                const videoSections = await API.search(queryStr, apiFetch, 'videos');
+                const videoIds = [];
+                for (const item of videoSections.flatMap(s => s.items).filter(i => i.videoId)) {
+                  if (tried.has(item.videoId) || videoIds.length >= 2) continue;
+                  if (expectedTitle && !isTrackCandidateMatch(item.title, item.artist, expectedTitle, expectedArtist)) continue;
+                  tried.add(item.videoId);
+                  videoIds.push(item.videoId);
+                }
+                if (videoIds.length) {
+                  console.log(`${PLUGIN_LABEL} Retrying resolveByQuery with YouTube video candidates: ${videoIds.join(', ')}`);
+                  info = await tryIds(videoIds);
+                }
+              }
+
+              if (!info) {
+                const webIds = await searchYouTubeWebFallback(queryStr, apiFetch, {
+                  expectedTitle,
+                  expectedArtist,
+                  expectedDuration,
+                  excludeSet: tried,
+                  limit: 2,
+                });
+                if (webIds.length) {
+                  console.log(`${PLUGIN_LABEL} Retrying resolveByQuery with web lyric/fan uploads: ${webIds.join(', ')}`);
+                  info = await tryIds(webIds);
+                }
+              }
+
+              if (!info) {
+                if (sawAuth) self._notifyAuthRequired();
+                return null;
+              }
               return { url: info.url, headers: info.headers, format: /webm/.test(info.mimeType) ? 'webm' : 'm4a', isFullStream: true };
             } catch (e) {
               console.warn(`${PLUGIN_LABEL} resolveByQuery error:`, e);
@@ -3765,18 +3990,19 @@
       const isOAuthSignedIn = Boolean(this.config.oauth?.refreshToken);
       const hasSapisid = Boolean(extractSapisid(this.config.cookie));
       const hasCookie = Boolean(this.config.cookie && this.config.cookie.trim());
+      const isSignedIn = hasSapisid || isOAuthSignedIn;
       const pending = this._oauthPending;
 
-      const accountStatusText = isOAuthSignedIn
-        ? 'Signed in (YouTube TV OAuth active)'
-        : hasSapisid
-          ? 'Signed in (SAPISID cookie active)'
+      const accountStatusText = hasSapisid
+        ? 'Signed in (YouTube session active)'
+        : isOAuthSignedIn
+          ? 'Signed in (TV OAuth — re-sign recommended)'
           : hasCookie
             ? 'Cookie saved, but missing SAPISID / __Secure-3PAPISID'
             : 'Not signed in (Anonymous mode)';
-      const accountStatusColor = (isOAuthSignedIn || hasSapisid)
+      const accountStatusColor = hasSapisid
         ? '#1db954'
-        : hasCookie
+        : (isOAuthSignedIn || hasCookie)
           ? '#f59e0b'
           : 'var(--text-subdued,#8e8e8e)';
 
@@ -3798,9 +4024,10 @@
             </div>
           </div>
         `
-        : isOAuthSignedIn
+        : isSignedIn
           ? `
             <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+              ${!hasSapisid && this.api.auth?.openYouTubeLogin ? '<button type="button" class="ytm-save-btn" id="ytm-oauth-signin" style="flex:1;margin-top:0;">Sign in with Browser</button>' : ''}
               <button type="button" class="ytm-add-btn" id="ytm-test-auth" style="flex:1;margin-top:0;">Test Connection</button>
               <button type="button" class="ytm-add-btn" id="ytm-oauth-signout" style="flex:1;margin-top:0;border-color:rgba(241,94,108,0.5);color:#f15e6c;">Sign Out</button>
             </div>
@@ -3854,22 +4081,50 @@
 
       const signinBtn = document.getElementById('ytm-oauth-signin');
       if (signinBtn) {
+        const origLabel = signinBtn.textContent || 'Sign in with YouTube';
         signinBtn.onclick = async () => {
           signinBtn.disabled = true;
-          signinBtn.textContent = 'Starting sign-in…';
+          signinBtn.textContent = 'Waiting for sign-in…';
           try {
+            if (typeof this.api.auth?.openYouTubeLogin === 'function') {
+              const cookieHeader = await this.api.auth.openYouTubeLogin();
+              if (cookieHeader) {
+                this.config.cookie = cookieHeader;
+                this.config.oauth = null;
+                streamCache.clear();
+                lastWorkingContextLabel = null;
+                resetVisitorData();
+                await this._saveConfig();
+                const banner = document.getElementById('ytm-auth-banner');
+                if (banner) banner.style.display = 'none';
+                this._toast('Signed in to YouTube!');
+                this._buildSettingsBody();
+                return;
+              }
+              signinBtn.disabled = false;
+              signinBtn.textContent = origLabel;
+              return;
+            }
             await this._startTvOAuth();
           } catch (err) {
-            this._toast(`Sign-in error: ${err.message}`);
+            const msg = err?.message || String(err);
+            this._toast(`Sign-in error: ${msg}`);
+            if (/not found|desktop/i.test(msg)) {
+              const details = document.querySelector('#ytm-settings-body details');
+              if (details) details.open = true;
+            }
             signinBtn.disabled = false;
-            signinBtn.textContent = 'Sign in with YouTube';
+            signinBtn.textContent = origLabel;
           }
         };
       }
 
       const signoutBtn = document.getElementById('ytm-oauth-signout');
       if (signoutBtn) {
-        signoutBtn.onclick = () => this._signOutOAuth();
+        signoutBtn.onclick = async () => {
+          this.config.cookie = '';
+          await this._signOutOAuth();
+        };
       }
 
       const copyBtn = document.getElementById('ytm-oauth-copy');
@@ -7100,11 +7355,62 @@
 
       try {
         // Resolve direct InnerTube stream URL (played by Rust/native or HTML5).
-        const info = await resolveStreamInfo(targetTrack.videoId, (u, o) => this._apiFetch(u, o), {
-          cookie: this.config.cookie,
-          getOAuthToken: () => this._getValidOAuthToken(),
-          onAuthRequired: () => this._notifyAuthRequired(),
-        });
+        const apiFetch = (u, o) => this._apiFetch(u, o);
+        const tried = new Set([targetTrack.videoId]);
+        let sawAuth = false;
+        let info = null;
+
+        try {
+          info = await resolveStreamInfo(targetTrack.videoId, apiFetch, {
+            cookie: this.config.cookie,
+            getOAuthToken: () => this._getValidOAuthToken(),
+            onAuthRequired: () => { sawAuth = true; },
+          });
+        } catch (primaryErr) {
+          const fallbackIds = [];
+          if (track.videoId && !tried.has(track.videoId)) {
+            tried.add(track.videoId);
+            fallbackIds.push(track.videoId);
+          }
+          const q = `${track.title || ''} ${track.artist || ''}`.trim();
+          if (q) {
+            try {
+              const videoSections = await API.search(q, apiFetch, 'videos');
+              for (const item of videoSections.flatMap(s => s.items).filter(i => i.videoId)) {
+                if (tried.has(item.videoId) || fallbackIds.length >= 3) continue;
+                if (track.title && !isTrackCandidateMatch(item.title, item.artist, track.title, track.artist)) continue;
+                tried.add(item.videoId);
+                fallbackIds.push(item.videoId);
+              }
+            } catch (_) {}
+            if (fallbackIds.length < 3) {
+              const webIds = await searchYouTubeWebFallback(q, apiFetch, {
+                expectedTitle: track.title || '',
+                expectedArtist: track.artist || '',
+                expectedDuration: Number(track.duration) || 0,
+                excludeSet: tried,
+                limit: 2,
+              });
+              fallbackIds.push(...webIds);
+            }
+          }
+          for (const altId of fallbackIds) {
+            try {
+              console.log(`${PLUGIN_LABEL} Primary ${targetTrack.videoId} failed, trying alternate ${altId}`);
+              info = await resolveStreamInfo(altId, apiFetch, {
+                cookie: this.config.cookie,
+                getOAuthToken: () => this._getValidOAuthToken(),
+                onAuthRequired: () => { sawAuth = true; },
+              });
+              targetTrack = { ...targetTrack, videoId: altId };
+              break;
+            } catch (_) {}
+          }
+          if (!info) {
+            if (sawAuth) this._notifyAuthRequired();
+            throw primaryErr;
+          }
+        }
         const finalUrl = info.url;
 
         const exactDuration = targetTrack.duration || videoDurationCache.get(targetTrack.videoId) || null;

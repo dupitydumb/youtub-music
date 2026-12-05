@@ -2034,6 +2034,7 @@
     const tvSession = (hasOAuth || hasCookie) ? await getTvPlayerSession(apiFetch) : { visitorData: null, sts: null, decipherSig: null };
     const errors = [];
     let sawLoginRequired = false;
+    let lastResortFallback = null;
 
     for (const ctx of ordered) {
       try {
@@ -2086,7 +2087,6 @@
           errors.push(`${ctx.label}: no direct audio url`);
           continue;
         }
-        lastWorkingContextLabel = ctx.label;
         const info = {
           url: picked.url,
           mimeType: picked.mimeType || '',
@@ -2096,12 +2096,26 @@
           headers: ctx.userAgent ? { 'User-Agent': ctx.userAgent } : undefined,
           client: ctx.label,
         };
+        const isMuxedOrHe = /^video\//i.test(picked.mimeType || '') || isIncompatibleAudioFormat(picked);
+        if (isMuxedOrHe) {
+          if (!lastResortFallback) lastResortFallback = info;
+          errors.push(`${ctx.label}: only muxed/HE-AAC fallback (itag=${picked.itag ?? '?'})`);
+          continue;
+        }
+        lastWorkingContextLabel = ctx.label;
         streamCache.set(videoId, { info, exp: Date.now() + STREAM_TTL_MS });
         console.log(`${PLUGIN_LABEL} stream via InnerTube (${ctx.label}) itag=${picked.itag ?? '?'} ${info.mimeType}`);
         return info;
       } catch (e) {
         errors.push(`${ctx.label}: ${e.message}`);
       }
+    }
+
+    if (lastResortFallback) {
+      lastWorkingContextLabel = lastResortFallback.client;
+      streamCache.set(videoId, { info: lastResortFallback, exp: Date.now() + STREAM_TTL_MS });
+      console.log(`${PLUGIN_LABEL} stream via InnerTube (${lastResortFallback.client}) fallback itag=${lastResortFallback.itag ?? '?'} ${lastResortFallback.mimeType}`);
+      return lastResortFallback;
     }
 
     lastWorkingContextLabel = null;
@@ -2236,13 +2250,32 @@
     return out;
   }
 
+  function hasHeAudioXtag(f) {
+    const url = String(f?.url || '');
+    if (/(?:[?&]|%26)xtags=[^&]*heaudio/i.test(url) || /heaudio/i.test(String(f?.xtags || ''))) {
+      return true;
+    }
+    if (f?.xtags && typeof atob === 'function') {
+      try {
+        if (/heaudio/i.test(atob(String(f.xtags)))) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function isIncompatibleAudioFormat(f) {
+    return /mp4a\.40\.(?:5|29|42)\b|ec-3|ac-3|dtsc|dtse/i.test(f?.mimeType || '') ||
+      Number(f?.itag) === 139 ||
+      Number(f?.itag) === 599 ||
+      hasHeAudioXtag(f);
+  }
+
   // Prefer AAC-LC (mp4a.40.2, itag 141/140) for universal Symphonia + iOS AVPlayer support,
-  // then Opus/WebM (Audion decodes Opus natively via opus-rs), and demote HE-AAC (mp4a.40.5/29, 139).
+  // then Opus/WebM (Audion decodes Opus natively via opus-rs), and demote HE-AAC (mp4a.40.5/29, 139, heaudio).
   function pickBestAudio(formats) {
     const audio = formats.filter(f => f.mimeType?.startsWith('audio/'));
     const byBitrate = (a, b) => (b.bitrate || b.averageBitrate || 0) - (a.bitrate || a.averageBitrate || 0);
-    const isIncompatibleAac = (f) =>
-      /mp4a\.40\.(?:5|29|42)\b|ec-3|ac-3|dtsc|dtse/i.test(f.mimeType || '') || Number(f.itag) === 139;
+    const isIncompatibleAac = isIncompatibleAudioFormat;
     const isAacLc = (f) => {
       const mime = f.mimeType || '';
       if (!/audio\/mp4/i.test(mime) || isIncompatibleAac(f)) return false;
@@ -2272,6 +2305,9 @@
 
     const otherCompat = audio.filter(f => !/audio\/webm/i.test(f.mimeType || '') && !isIncompatibleAac(f)).sort(byBitrate);
     if (otherCompat.length) return otherCompat[0];
+
+    const muxedCompat = formats.find(f => /video\/mp4/.test(f.mimeType || '') && f.audioQuality && !isIncompatibleAac(f));
+    if (muxedCompat) return muxedCompat;
 
     const heOrRemaining = audio.filter(f => !/audio\/webm/i.test(f.mimeType || '')).sort(byBitrate);
     if (heOrRemaining.length) return heOrRemaining[0];

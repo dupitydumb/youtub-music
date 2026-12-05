@@ -205,19 +205,22 @@
     }
 
     const isOfficialArtist = pageType === 'MUSIC_PAGE_TYPE_ARTIST';
+    const hasKnownArtist = Boolean(artist && !/^(unknown|unknown artist|various|various artists)$/i.test(artist));
 
     const isChannelOrLabel = isVideoOrChannel ||
       pageType === 'MUSIC_PAGE_TYPE_USER_CHANNEL' ||
-      !artist ||
+      !hasKnownArtist ||
       /^(vevo|official|channel|music|records|label|curator|lyrics|nation|media|tv|sounds?|audio|entertainment|club|city|hub|studios?)$/i.test(artist) ||
       /(?:vevo|records|entertainment|official\s*channel|music\s*channel)$/i.test(artist) ||
       /^(trap\s*nation|7clouds|proximity|lyrical\s*lemonade|selected\.|spinnin'\s*records|monstercat|live\s*aid|mister\s*suicidesheep|chilledcow|lofi\s*girl)$/i.test(artist);
 
-    const splitMatch = title.match(/^(.+?)\s+[-–—|:_]\s+(.+)$/);
+    const splitMatch = title.match(/^(.+?)\s+[-–—|:]\s+(.+)$/);
     if (splitMatch && (!isOfficialArtist || isChannelOrLabel)) {
       const left = splitMatch[1].trim();
       const right = splitMatch[2].trim();
-      if (left.length > 0 && right.length > 0) {
+      const openParens = (left.match(/\(/g)?.length || 0) - (left.match(/\)/g)?.length || 0);
+      const openBrackets = (left.match(/\[/g)?.length || 0) - (left.match(/\]/g)?.length || 0);
+      if (left.length > 0 && right.length > 0 && openParens === 0 && openBrackets === 0) {
         artist = left;
         title = right;
       }
@@ -342,14 +345,73 @@
     return /^\d{1,2}:\d{2}(?::\d{2})?$/.test((txt || '').trim());
   }
 
+  function isSeparatorRun(txt) {
+    const t = (txt || '').trim();
+    if (!t) return true;
+    if (/^[•·&,/+|—–-]+$/.test(t)) return true;
+    return /^(?:feat\.?|ft\.?|featuring|with)$/i.test(t);
+  }
+
   function isStatOrType(txt) {
     const t = (txt || '').trim();
     if (!t) return true;
     if (isDurationStr(t)) return true;
     if (/^(Song|Video|Episode|Artist|Album|Playlist|Single|EP|Channel)$/i.test(t)) return true;
     if (/^\d{4}$/.test(t)) return true; // year
-    if (/(views|plays|subscribers|listeners|monthly audience)/i.test(t)) return true;
+    if (/^(?:[\d.,]+\s*[KMBT]?\s+)?(?:views|plays|subscribers|listeners|monthly\s+(?:audience|listeners))$/i.test(t)) return true;
+    if (/\d/.test(t) && /\b(?:views|plays|subscribers|listeners|monthly\s+(?:audience|listeners))\b/i.test(t)) return true;
     return false;
+  }
+
+  function extractArtistAndBrowseFromRuns(runs) {
+    if (!Array.isArray(runs) || !runs.length) return { artist: '', artistBrowseId: null, isVerifiedArtist: false };
+    const artistRuns = [];
+    for (const r of runs) {
+      const text = (r?.text || '').trim();
+      if (!text || isStatOrType(text) || isSeparatorRun(text)) continue;
+      const bNav = r.navigationEndpoint?.browseEndpoint;
+      const runPT = bNav?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType;
+      if (runPT?.includes('ARTIST')) {
+        artistRuns.push({ text, browseId: bNav?.browseId || null });
+      }
+    }
+    if (artistRuns.length) {
+      return {
+        artist: artistRuns.map(a => a.text).join(', '),
+        artistBrowseId: artistRuns[0].browseId,
+        isVerifiedArtist: true,
+      };
+    }
+
+    // Group runs into • / · separated segments so multi-artist segments ("A & B") don't split or pick "&"
+    const segments = [[]];
+    for (const r of runs) {
+      const raw = r?.text || '';
+      const trimmed = raw.trim();
+      if (trimmed === '•' || trimmed === '·') {
+        segments.push([]);
+        continue;
+      }
+      segments[segments.length - 1].push(r);
+    }
+    for (const seg of segments) {
+      const segText = seg.map(r => r?.text || '').join('').trim();
+      if (!segText || isStatOrType(segText) || isSeparatorRun(segText)) continue;
+      // Skip explicit album/playlist-only segments if encountered first
+      const hasAlbumOrPlaylistOnly = seg.some(r => {
+        const bId = r.navigationEndpoint?.browseEndpoint?.browseId || '';
+        const rPt = r.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType || '';
+        return rPt.includes('ALBUM') || rPt.includes('SINGLE') || rPt.includes('PLAYLIST') || bId.startsWith('MPRE');
+      });
+      if (hasAlbumOrPlaylistOnly) continue;
+      const browseRun = seg.find(r => r.navigationEndpoint?.browseEndpoint?.browseId);
+      return {
+        artist: segText,
+        artistBrowseId: browseRun?.navigationEndpoint?.browseEndpoint?.browseId || null,
+        isVerifiedArtist: false,
+      };
+    }
+    return { artist: '', artistBrowseId: null, isVerifiedArtist: false };
   }
 
   function parseDurationText(txt) {
@@ -972,20 +1034,19 @@
       }
 
       const kind = classifyMusicItem(item, { subtitle, pageType });
+      const extractedCard = extractArtistAndBrowseFromRuns(subRuns);
 
       if (videoId) {
-        let cardArtist = '';
-        for (const r of subRuns) {
-          const t = r.text?.trim() || '';
-          if (!cardArtist && !isStatOrType(t)) {
-            cardArtist = t;
-            break;
-          }
-        }
-        const cleaned = cleanTitleAndArtist(title, cardArtist, pageType, true);
+        const cleaned = cleanTitleAndArtist(
+          title,
+          extractedCard.artist,
+          extractedCard.isVerifiedArtist ? 'MUSIC_PAGE_TYPE_ARTIST' : pageType,
+          !extractedCard.isVerifiedArtist && !kind.isSong,
+        );
         return {
           title: cleaned.title,
           artist: cleaned.artist,
+          artistBrowseId: extractedCard.artistBrowseId,
           thumb,
           browseId,
           videoId,
@@ -1001,6 +1062,8 @@
       }
       return {
         title,
+        artist: extractedCard.artist || '',
+        artistBrowseId: extractedCard.artistBrowseId,
         thumb,
         browseId,
         videoId,
@@ -1077,71 +1140,73 @@
 
       // Subtitle/artist/album — col1 is usually "artist • album • year" runs
       // Filter out separator runs (• ·) and pick meaningful text
-      const col1Runs  = (col1?.runs || []).filter(r => r.text && r.text.trim() !== '•' && r.text.trim() !== '·');
-      const col2Runs  = (col2?.runs || []).filter(r => r.text && r.text.trim() !== '•' && r.text.trim() !== '·');
-      const col3Runs  = (col3?.runs || []).filter(r => r.text && r.text.trim() !== '•' && r.text.trim() !== '·');
+      const col1Runs  = (col1?.runs || []).filter(r => r.text && !isSeparatorRun(r.text));
+      const col2Runs  = (col2?.runs || []).filter(r => r.text && !isSeparatorRun(r.text));
+      const col3Runs  = (col3?.runs || []).filter(r => r.text && !isSeparatorRun(r.text));
 
-      // Try to find artist vs album from navigation endpoints
-      let artist = '', album = '', artistBrowseId = null, albumBrowseId = null;
+      // Try to find artist(s) vs album from navigation endpoints
+      let album = '', albumBrowseId = null;
+      const artistRunNames = [];
+      let artistBrowseId = null;
       let isVerifiedArtist = false;
       const allSubRuns = [...col1Runs, ...col2Runs, ...col3Runs];
       for (const run of allSubRuns) {
         const bNav = run.navigationEndpoint?.browseEndpoint;
         const bId = bNav?.browseId;
         const runPT = bNav?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType;
+        const text = run.text?.trim();
+        if (!text || isStatOrType(text) || isSeparatorRun(text)) continue;
         if (runPT?.includes('ARTIST')) {
-          if (!artist && !isStatOrType(run.text)) {
-            artist = run.text.trim();
-            artistBrowseId = bId;
-            isVerifiedArtist = true;
-          }
+          if (!artistRunNames.includes(text)) artistRunNames.push(text);
+          if (!artistBrowseId && bId) artistBrowseId = bId;
+          isVerifiedArtist = true;
         } else if (runPT?.includes('ALBUM') || runPT?.includes('SINGLE') || (bId && bId.startsWith('MPRE'))) {
-          if (!album && !isStatOrType(run.text)) {
-            album = run.text.trim();
+          if (!album) {
+            album = text;
             albumBrowseId = bId;
           }
         }
       }
 
-      // If not found by endpoint tags, fall back to run text without stats or durations
+      let artist = artistRunNames.join(', ');
       if (!artist) {
-        for (const run of col1Runs) {
-          const text = run.text?.trim();
-          if (isStatOrType(text)) continue;
-          artist = text;
-          artistBrowseId = run.navigationEndpoint?.browseEndpoint?.browseId || null;
-          break;
-        }
+        const fallbackCol1 = extractArtistAndBrowseFromRuns(col1?.runs || []);
+        const fallbackCol2 = !fallbackCol1.artist ? extractArtistAndBrowseFromRuns(col2?.runs || []) : null;
+        const pickedFallback = fallbackCol1.artist ? fallbackCol1 : (fallbackCol2 || fallbackCol1);
+        artist = pickedFallback.artist;
+        artistBrowseId = artistBrowseId || pickedFallback.artistBrowseId;
+        isVerifiedArtist = isVerifiedArtist || pickedFallback.isVerifiedArtist;
       }
-      if (!artist && col2Runs.length) {
-        for (const run of col2Runs) {
-          const text = run.text?.trim();
-          if (isStatOrType(text)) continue;
-          artist = text;
-          artistBrowseId = run.navigationEndpoint?.browseEndpoint?.browseId || null;
-          break;
-        }
-      }
+
       if (!album) {
         for (const run of [...col1Runs, ...col2Runs]) {
           const text = run.text?.trim();
-          if (isStatOrType(text) || text === artist) continue;
+          if (!text || isStatOrType(text) || isSeparatorRun(text) || text === artist || artistRunNames.includes(text)) continue;
+          const bId = run.navigationEndpoint?.browseEndpoint?.browseId;
+          const runPT = run.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType;
+          if (runPT?.includes('ARTIST')) continue;
+          if (!bId && artist && artist.includes(text)) continue;
           album = text;
-          albumBrowseId = run.navigationEndpoint?.browseEndpoint?.browseId || null;
+          albumBrowseId = bId || null;
           break;
         }
       }
 
-      const cleaned = cleanTitleAndArtist(title, artist, isVerifiedArtist ? 'MUSIC_PAGE_TYPE_ARTIST' : (pageType || 'MUSIC_PAGE_TYPE_USER_CHANNEL'), !!videoId);
+      const subText = cols.map(c => getText(c?.musicResponsiveListItemFlexColumnRenderer?.text)).join(' • ');
+      const kind = classifyMusicItem(item, { subtitle: subText, album, isVerifiedArtist, pageType });
+
+      const cleaned = cleanTitleAndArtist(
+        title,
+        artist,
+        isVerifiedArtist ? 'MUSIC_PAGE_TYPE_ARTIST' : (pageType || 'MUSIC_PAGE_TYPE_USER_CHANNEL'),
+        !isVerifiedArtist && !kind.isSong && Boolean(videoId),
+      );
       title = cleaned.title;
       artist = cleaned.artist;
 
       const isExplicit = !!(listItem.badges?.some(b =>
         b.musicInlineBadgeRenderer?.icon?.iconType === 'MUSIC_EXPLICIT_BADGE'
       ));
-
-      const subText = cols.map(c => getText(c?.musicResponsiveListItemFlexColumnRenderer?.text)).join(' • ');
-      const kind = classifyMusicItem(item, { subtitle: subText, album, isVerifiedArtist, pageType });
 
       return {
         title,
@@ -1322,13 +1387,11 @@
                         card.buttons?.find(b => b.musicPlayButtonRenderer)?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId || null;
 
         const cardSubRuns = card.subtitle?.runs || [];
-        let cardArtist = '';
+        const extractedHero = extractArtistAndBrowseFromRuns(cardSubRuns);
+        let cardArtist = extractedHero.artist;
         let cardDuration = 0;
         for (const r of cardSubRuns) {
           const t = r.text?.trim() || '';
-          if (!cardArtist && !isStatOrType(t)) {
-            cardArtist = t;
-          }
           if (!cardDuration) {
             const d = parseDurationText(t);
             if (d > 0) cardDuration = d;
@@ -1342,15 +1405,38 @@
           videoDurationCache.set(videoId, cardDuration);
         }
 
+        const cardKind = classifyMusicItem(c, { subtitle, pageType });
+
         let heroTitle = title;
         if (videoId) {
-          const cleaned = cleanTitleAndArtist(title, cardArtist, pageType, true);
+          const cleaned = cleanTitleAndArtist(
+            title,
+            cardArtist,
+            extractedHero.isVerifiedArtist ? 'MUSIC_PAGE_TYPE_ARTIST' : pageType,
+            !extractedHero.isVerifiedArtist && !cardKind.isSong,
+          );
           heroTitle = cleaned.title;
           cardArtist = cleaned.artist;
         }
 
-        const cardKind = classifyMusicItem(c, { subtitle, pageType });
-        const cardTracks = (card.contents || []).map(parseMusicItem).filter(Boolean);
+        const isCardArtist = Boolean(
+          pageType?.includes('ARTIST') ||
+          browseId?.startsWith('UC') ||
+          /^\s*artist\b/i.test(subtitle || '')
+        );
+        const heroFallbackArtist = isCardArtist ? (heroTitle || title) : cardArtist;
+        const heroFallbackArtistId = isCardArtist ? browseId : extractedHero.artistBrowseId;
+
+        const cardTracks = (card.contents || [])
+          .map(parseMusicItem)
+          .filter(Boolean)
+          .map(t => ({
+            ...t,
+            artist: (t.artist && !isStatOrType(t.artist) && !isSeparatorRun(t.artist))
+              ? t.artist
+              : (heroFallbackArtist || ''),
+            artistBrowseId: t.artistBrowseId || heroFallbackArtistId || null,
+          }));
 
         rawHeroCard = {
           _type: 'card-hero',
@@ -1987,6 +2073,7 @@
             const info = {
               url: data.streamingData.hlsManifestUrl,
               mimeType: 'application/x-mpegURL',
+              itag: null,
               contentLength: null,
               bitrate: null,
               headers: ctx.userAgent ? { 'User-Agent': ctx.userAgent } : undefined,
@@ -2003,13 +2090,14 @@
         const info = {
           url: picked.url,
           mimeType: picked.mimeType || '',
+          itag: picked.itag != null ? Number(picked.itag) : null,
           contentLength: Number(picked.contentLength) || null,
-          bitrate: picked.bitrate || picked.averageBitrate || null,
+          bitrate: picked.averageBitrate || picked.bitrate || null,
           headers: ctx.userAgent ? { 'User-Agent': ctx.userAgent } : undefined,
           client: ctx.label,
         };
         streamCache.set(videoId, { info, exp: Date.now() + STREAM_TTL_MS });
-        console.log(`${PLUGIN_LABEL} stream via InnerTube (${ctx.label}) ${info.mimeType}`);
+        console.log(`${PLUGIN_LABEL} stream via InnerTube (${ctx.label}) itag=${picked.itag ?? '?'} ${info.mimeType}`);
         return info;
       } catch (e) {
         errors.push(`${ctx.label}: ${e.message}`);
@@ -2148,18 +2236,116 @@
     return out;
   }
 
-  // AAC/m4a first (Symphonia can't decode Opus), WebM only as a last resort.
+  // Prefer AAC-LC (mp4a.40.2, itag 141/140) for universal Symphonia + iOS AVPlayer support,
+  // then Opus/WebM (Audion decodes Opus natively via opus-rs), and demote HE-AAC (mp4a.40.5/29, 139).
   function pickBestAudio(formats) {
     const audio = formats.filter(f => f.mimeType?.startsWith('audio/'));
     const byBitrate = (a, b) => (b.bitrate || b.averageBitrate || 0) - (a.bitrate || a.averageBitrate || 0);
-    const m4a = audio.filter(f => /audio\/mp4/.test(f.mimeType)).sort(byBitrate);
-    if (m4a.length) return m4a[0];
-    const other = audio.filter(f => !/audio\/webm/.test(f.mimeType)).sort(byBitrate);
-    if (other.length) return other[0];
+    const isIncompatibleAac = (f) =>
+      /mp4a\.40\.(?:5|29|42)\b|ec-3|ac-3|dtsc|dtse/i.test(f.mimeType || '') || Number(f.itag) === 139;
+    const isAacLc = (f) => {
+      const mime = f.mimeType || '';
+      if (!/audio\/mp4/i.test(mime) || isIncompatibleAac(f)) return false;
+      const itag = Number(f.itag);
+      return /mp4a\.40\.2\b/i.test(mime) || itag === 141 || itag === 140;
+    };
+    const isOpusWebm = (f) => {
+      const mime = f.mimeType || '';
+      if (!/audio\/webm/i.test(mime)) return false;
+      return /opus/i.test(mime) || [251, 250, 249, 774].includes(Number(f.itag));
+    };
+
+    const aacLc = audio.filter(isAacLc).sort((a, b) => {
+      const itagA = Number(a.itag), itagB = Number(b.itag);
+      if (itagA !== itagB) {
+        if (itagA === 141) return -1;
+        if (itagB === 141) return 1;
+        if (itagA === 140) return -1;
+        if (itagB === 140) return 1;
+      }
+      return byBitrate(a, b);
+    });
+    if (aacLc.length) return aacLc[0];
+
+    const opusWebm = audio.filter(isOpusWebm).sort(byBitrate);
+    if (opusWebm.length) return opusWebm[0];
+
+    const otherCompat = audio.filter(f => !/audio\/webm/i.test(f.mimeType || '') && !isIncompatibleAac(f)).sort(byBitrate);
+    if (otherCompat.length) return otherCompat[0];
+
+    const heOrRemaining = audio.filter(f => !/audio\/webm/i.test(f.mimeType || '')).sort(byBitrate);
+    if (heOrRemaining.length) return heOrRemaining[0];
+
     const webm = audio.sort(byBitrate);
     if (webm.length) return webm[0];
     // Muxed MP4 (itag 18) as a last resort
     return formats.find(f => /video\/mp4/.test(f.mimeType || '') && f.audioQuality) || null;
+  }
+
+  const YOUTUBE_ITAG_BITRATE_KBPS = {
+    18: 96,
+    139: 48,
+    140: 128,
+    141: 256,
+    171: 128,
+    172: 256,
+    249: 50,
+    250: 70,
+    251: 160,
+    256: 192,
+    258: 384,
+    327: 256,
+    328: 384,
+    774: 256,
+  };
+
+  function resolveInfoItag(info) {
+    const direct = Number(info?.itag);
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    const match = String(info?.url || '').match(/[?&]itag=(\d+)/i);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return 0;
+  }
+
+  function inferYouTubeStreamFormat(info) {
+    const mime = String(info?.mimeType || '').toLowerCase();
+    const url = String(info?.url || '');
+    const itag = resolveInfoItag(info);
+    if (/mpegurl|m3u8/.test(mime) || /\.m3u8(?:[?#]|$)/i.test(url)) return 'hls';
+    if (/opus|webm/.test(mime) || [249, 250, 251, 774].includes(itag)) return 'opus';
+    if (/vorbis/.test(mime) || [171, 172].includes(itag)) return 'ogg';
+    if (/mp4a|mp4|aac/.test(mime) || [18, 139, 140, 141, 256, 258, 327, 328].includes(itag)) return 'aac';
+    return undefined;
+  }
+
+  function inferYouTubeStreamBitrateKbps(info) {
+    const raw = Number(info?.bitrate) || 0;
+    if (raw > 0) {
+      // InnerTube returns bitrate/averageBitrate in bps; normalize to kbps for Audion.
+      return Math.round(raw >= 1000 ? raw / 1000 : raw);
+    }
+    const itag = resolveInfoItag(info);
+    return YOUTUBE_ITAG_BITRATE_KBPS[itag] || undefined;
+  }
+
+  function toStreamResult(info, includeContentLength = false) {
+    if (!info || !info.url) return null;
+    const format = inferYouTubeStreamFormat(info);
+    const bitrate = inferYouTubeStreamBitrateKbps(info);
+    const res = {
+      url: info.url,
+      headers: info.headers,
+      ...(format ? { format } : {}),
+      ...(bitrate ? { bitrate } : {}),
+      isFullStream: true,
+    };
+    if (includeContentLength && info.contentLength) {
+      res.contentLength = info.contentLength;
+    }
+    return res;
   }
 
   // Styles
@@ -3055,14 +3241,7 @@
                 getOAuthToken: () => self._getValidOAuthToken(),
                 onAuthRequired: () => self._notifyAuthRequired(),
               });
-              const isWebm = /webm/.test(info.mimeType);
-              return {
-                url: info.url,
-                headers: info.headers,
-                format: isWebm ? 'webm' : 'm4a',
-                contentLength: info.contentLength || undefined,
-                isFullStream: true,
-              };
+              return toStreamResult(info, true);
             } catch (e) {
               console.warn(`${PLUGIN_LABEL} getStream error:`, e);
               return null;
@@ -3144,7 +3323,7 @@
                 if (sawAuth) self._notifyAuthRequired();
                 return null;
               }
-              return { url: info.url, headers: info.headers, format: /webm/.test(info.mimeType) ? 'webm' : 'm4a', isFullStream: true };
+              return toStreamResult(info, false);
             } catch (e) {
               console.warn(`${PLUGIN_LABEL} resolveByQuery error:`, e);
               return null;
@@ -3192,7 +3371,7 @@
                       source_type: SOURCE_TYPE,
                       provider_id: SOURCE_TYPE,
                       title: it.title || 'Unknown Title',
-                      artist: it.artist || 'Unknown Artist',
+                      artist: (it.artist && !isStatOrType(it.artist) && !isSeparatorRun(it.artist)) ? it.artist : 'Unknown Artist',
                       album: it.album || undefined,
                       duration: it.duration || 0,
                       cover_url: it.thumb || (it.videoId ? ytThumb(it.videoId, 'hqdefault') : undefined),
@@ -3200,13 +3379,15 @@
                       album_id: it.albumBrowseId || undefined,
                     });
                   } else if (it.browseId) {
-                    const isArtist = it.pageType?.includes('ARTIST') || it.browseId.startsWith('UC') || secTitle.includes('artist');
-                    const isAlbum = it.pageType?.includes('ALBUM') || it.browseId.startsWith('MPRE') || secTitle.includes('album') || secTitle.includes('single') || secTitle.includes('release');
+                    const subLead = String(it.subtitle || '').split('•')[0].trim().toLowerCase();
+                    const isPlaylist = it.pageType?.includes('PLAYLIST') || it.browseId.startsWith('VL') || it.browseId.startsWith('PL') || it.browseId.startsWith('RD') || subLead === 'playlist';
+                    const isArtist = !isPlaylist && (it.pageType?.includes('ARTIST') || it.browseId.startsWith('UC') || subLead === 'artist' || (secTitle.includes('artist') && !secTitle.includes('album')));
+                    const isAlbum = !isPlaylist && !isArtist && (it.pageType?.includes('ALBUM') || it.pageType?.includes('SINGLE') || it.browseId.startsWith('MPRE') || ['album', 'single', 'ep'].includes(subLead) || (secTitle.includes('album') && !secTitle.includes('artist')) || secTitle.includes('single') || secTitle.includes('release'));
                     if (isAlbum) {
                       albums.push({
                         id: it.browseId,
                         title: it.title || 'Unknown Album',
-                        artist: it.artist || 'Unknown Artist',
+                        artist: (it.artist && !isStatOrType(it.artist) && !isSeparatorRun(it.artist)) ? it.artist : 'Unknown Artist',
                         artist_id: it.artistBrowseId || undefined,
                         cover_url: it.thumb || undefined,
                         year: it.year ? parseInt(it.year, 10) : undefined,
@@ -7412,6 +7593,7 @@
           }
         }
         const finalUrl = info.url;
+        const targetStream = toStreamResult(info, false);
 
         const exactDuration = targetTrack.duration || videoDurationCache.get(targetTrack.videoId) || null;
 
@@ -7434,6 +7616,8 @@
             external_id: actualItem.videoId,
             path:        `${SOURCE_TYPE}://${actualItem.videoId}`,
             stream_url:  isTarget ? finalUrl : null,
+            ...(isTarget && targetStream?.format ? { format: targetStream.format } : {}),
+            ...(isTarget && targetStream?.bitrate ? { bitrate: targetStream.bitrate } : {}),
           };
         });
 

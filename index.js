@@ -2112,7 +2112,7 @@
     }
 
     if (lastResortFallback) {
-      lastWorkingContextLabel = lastResortFallback.client;
+      lastWorkingContextLabel = null;
       streamCache.set(videoId, { info: lastResortFallback, exp: Date.now() + STREAM_TTL_MS });
       console.log(`${PLUGIN_LABEL} stream via InnerTube (${lastResortFallback.client}) fallback itag=${lastResortFallback.itag ?? '?'} ${lastResortFallback.mimeType}`);
       return lastResortFallback;

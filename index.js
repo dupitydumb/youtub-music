@@ -105,6 +105,7 @@ const POT_CLIENTS = new Set(['YTMUSIC', 'WEB', 'MWEB', 'WEB_EMBEDDED', 'TV_EMBED
 
 const SESSION_TTL_MS = 5 * 60 * 60 * 1000;
 const FORCE_SESSION_MIN_AGE_MS = 60 * 1000;
+const PROGRESSIVE_PREFER_TTL_MS = 30 * 60 * 1000;
 const NEG_CACHE_MS = 2 * 60 * 1000;
 const CLIENT_COOLDOWN_MS = 5 * 60 * 1000;
 const GLOBAL_COOLDOWN_BASE_MS = 20 * 1000;
@@ -474,6 +475,7 @@ function create(opts = {}) {
   let globalFails = 0;
   let globalCooldownUntil = 0;
   let lastWorkingClient = null;
+  let preferProgressiveUntil = 0;
 
   async function loadVisitorData() {
     if (visitorData) return visitorData;
@@ -605,16 +607,32 @@ function create(opts = {}) {
   }
 
   function toLegacyFormat(f, url) {
+    const mime = f.mime_type || '';
     return {
       url,
       itag: f.itag,
-      mimeType: f.mime_type,
+      mimeType: mime,
       bitrate: f.bitrate,
       averageBitrate: f.average_bitrate,
       contentLength: f.content_length,
-      audioQuality: f.audio_quality,
+      audioQuality: f.audio_quality || (/mp4a\./i.test(mime) || Number(f.itag) === 18 ? 'AUDIO_QUALITY_LOW' : undefined),
       xtags: f.xtags,
     };
+  }
+
+  function pickAdaptiveAudio(candidates) {
+    const audioOnly = candidates.filter((c) => /^audio\//i.test(c.mimeType || ''));
+    if (!audioOnly.length) return null;
+    return opts.pickBestAudio ? opts.pickBestAudio(audioOnly) : audioOnly[0];
+  }
+
+  function pickProgressiveMuxed(candidates) {
+    return (
+      candidates.find((c) => Number(c.itag) === 18) ||
+      candidates.find((c) => /^video\/mp4/i.test(c.mimeType || '') && /mp4a\.40\.2\b/i.test(c.mimeType || '')) ||
+      candidates.find((c) => /^video\/mp4/i.test(c.mimeType || '') && c.audioQuality) ||
+      null
+    );
   }
 
   // One client attempt. Returns { formats, hlsManifestUrl, duration, client, headers } or throws Error(reason).
@@ -666,10 +684,6 @@ function create(opts = {}) {
       }
     }
 
-    // PO-token variants to try for `pot=` on the URL: content-bound, then session-bound.
-    const potVariants = wantsPot ? [...new Set([contentPot, sessionPot].filter(Boolean))] : [null];
-    if (wantsPot && !potVariants.length) potVariants.push(null);
-
     const legacy = (pv) => formats.map(({ f, url }) => {
       if (!pv) return toLegacyFormat(f, url);
       const u = new URL(url);
@@ -677,19 +691,65 @@ function create(opts = {}) {
       return toLegacyFormat(f, u.toString());
     });
 
-    for (const pv of potVariants) {
-      const candidates = legacy(pv);
-      const picked = opts.pickBestAudio ? opts.pickBestAudio(candidates) : candidates.find((c) => /^audio\//.test(c.mimeType));
-      if (!picked) continue;
-      if (opts.probe === false || await probe(picked.url, ua, client, picked.contentLength)) {
+    const primaryPot = wantsPot ? (contentPot || sessionPot || null) : null;
+    if (opts.probe === false) {
+      return {
+        formats: legacy(primaryPot),
+        hlsManifestUrl: sd.hls_manifest_url || null,
+        duration: Number(info.basic_info?.duration) || 0,
+        client,
+        headers: outHeaders,
+      };
+    }
+
+    const tokenedCandidates = legacy(primaryPot);
+    const untokenedCandidates = primaryPot ? legacy(null) : tokenedCandidates;
+    const adaptiveAudio = pickAdaptiveAudio(tokenedCandidates);
+    const progressivePot = pickProgressiveMuxed(tokenedCandidates);
+    const progressiveRaw = primaryPot ? pickProgressiveMuxed(untokenedCandidates) : null;
+
+    // On Desktop WebView2, adaptiveAudio (itag=140 + PO token) passes head + EOF probes (206).
+    // On iOS WKWebView, BotGuard WebKit tokens can fall back to cold-start (~1 MB cap, EOF=403)
+    // for adaptive streams while progressive MP4 (itag=18, AAC-LC mp4a.40.2) passes head + EOF (206)
+    // and streams 100% of the track in progressive mode. Once observed, prefer progressive for 30m
+    // so subsequent tracks resolve in a single fast probe without hitting resolveByQuery timeouts.
+    const preferMuxed = Date.now() < preferProgressiveUntil;
+    const probePlan = [];
+    if (preferMuxed) {
+      if (progressiveRaw) probePlan.push({ fmt: progressiveRaw, kind: 'muxed' });
+      else if (progressivePot) probePlan.push({ fmt: progressivePot, kind: 'muxed' });
+      if (adaptiveAudio) probePlan.push({ fmt: adaptiveAudio, kind: 'adaptive' });
+    } else {
+      if (adaptiveAudio) probePlan.push({ fmt: adaptiveAudio, kind: 'adaptive' });
+      if (progressiveRaw) probePlan.push({ fmt: progressiveRaw, kind: 'muxed' });
+      if (progressivePot && (!progressiveRaw || progressivePot.url !== progressiveRaw.url)) {
+        probePlan.push({ fmt: progressivePot, kind: 'muxed' });
+      }
+    }
+
+    let adaptiveFailed = false;
+    for (const step of probePlan) {
+      const ok = await probe(step.fmt.url, ua, client, step.fmt.contentLength);
+      if (ok) {
+        if (step.kind === 'muxed' && (adaptiveFailed || !adaptiveAudio)) {
+          if (adaptiveFailed) {
+            preferProgressiveUntil = Date.now() + PROGRESSIVE_PREFER_TTL_MS;
+            log(`adaptive audio hit >1MB PO-token cap on ${client}; using progressive itag=${step.fmt.itag}`);
+          }
+        } else if (step.kind === 'adaptive') {
+          preferProgressiveUntil = 0;
+        }
+        // Return ONLY the verified winner so resolveViaEngine's pickBestAudio() cannot
+        // re-select an unprobed or EOF-capped adaptive format over the probed winner.
         return {
-          formats: candidates,
+          formats: [step.fmt],
           hlsManifestUrl: sd.hls_manifest_url || null,
           duration: Number(info.basic_info?.duration) || 0,
           client,
           headers: outHeaders,
         };
       }
+      if (step.kind === 'adaptive') adaptiveFailed = true;
     }
 
     if (sd.hls_manifest_url && client === 'IOS') {
@@ -807,6 +867,7 @@ function create(opts = {}) {
       globalFails = 0;
       globalCooldownUntil = 0;
       lastWorkingClient = null;
+      preferProgressiveUntil = 0;
     },
   };
 }
@@ -3188,7 +3249,7 @@ return wx(y4);})();
     const otherCompat = audio.filter(f => !/audio\/webm/i.test(f.mimeType || '') && !isIncompatibleAac(f)).sort(byBitrate);
     if (otherCompat.length) return otherCompat[0];
 
-    const muxedCompat = formats.find(f => /video\/mp4/.test(f.mimeType || '') && f.audioQuality && !isIncompatibleAac(f));
+    const muxedCompat = formats.find(f => /video\/mp4/.test(f.mimeType || '') && (f.audioQuality || /mp4a\./i.test(f.mimeType || '') || Number(f.itag) === 18) && !isIncompatibleAac(f));
     if (muxedCompat) return muxedCompat;
 
     const heOrRemaining = audio.filter(f => !/audio\/webm/i.test(f.mimeType || '')).sort(byBitrate);
@@ -3197,7 +3258,7 @@ return wx(y4);})();
     const webm = audio.sort(byBitrate);
     if (webm.length) return webm[0];
     // Muxed MP4 (itag 18) as a last resort
-    return formats.find(f => /video\/mp4/.test(f.mimeType || '') && f.audioQuality) || null;
+    return formats.find(f => /video\/mp4/.test(f.mimeType || '') && (f.audioQuality || /mp4a\./i.test(f.mimeType || '') || Number(f.itag) === 18)) || null;
   }
 
   const YOUTUBE_ITAG_BITRATE_KBPS = {

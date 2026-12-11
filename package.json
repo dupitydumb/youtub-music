@@ -1,8 +1,0 @@
-{
-  "name": "audion-youtube-music-plugin",
-  "private": true,
-  "type": "module",
-  "scripts": { "build": "node build.mjs" },
-  "dependencies": { "bgutils-js": "4.0.3", "youtubei.js": "18.3.0" },
-  "devDependencies": { "esbuild": "^0.28.0" }
-}

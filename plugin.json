@@ -1,7 +1,7 @@
 {
   "name": "YouTube Music",
   "safe_name": "youtube-music",
-  "version": "2.0.5",
+  "version": "2.0.7",
   "author": "Audion Community",
   "description": "YouTube Music client with personalized Home, mood feeds, studio prioritization, URL import, and Spotify-to-YouTube Music playlist converter. Uses InnerTube API (WEB_REMIX) + stream fallback chain.",
   "repo": "https://github.com/dupitydumb/youtub-music",
@@ -15,7 +15,8 @@
     "player:read",
     "library:read",
     "library:write",
-    "storage:local"
+    "storage:local",
+    "ui:contextmenu"
   ],
   "cross_plugin_access": [],
   "ui_slots": [
@@ -25,10 +26,6 @@
   "icon": "Youtube-Music-Logo.png",
   "icon_url": null,
   "category": "library",
-  "provides": [
-    "stream",
-    "metadata"
-  ],
   "tags": [
     "youtube",
     "youtube-music",
@@ -42,5 +39,11 @@
     "artists",
     "trending"
   ],
-  "license": "MIT"
+  "provides": [
+    "stream",
+    "metadata"
+  ],
+  "license": "MIT",
+  "integrity": null,
+  "sha256": null
 }

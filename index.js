@@ -4150,6 +4150,8 @@ return wx(y4);})();
     _playingVideoId: null,
     _searchCache: new MemCache(5 * 60 * 1000),   // 5 min
     _browseCache:  new MemCache(10 * 60 * 1000),  // 10 min
+    _watchCache:   new MemCache(60 * 1000),       // 60 s (coalesces Discover + trackChange radio fetches)
+    _watchInFlight: new Map(),
     _importAbortController: null,
     _fixAbortController: null,
     _importedData: null,
@@ -4599,7 +4601,7 @@ return wx(y4);})();
           },
           async getTrack(videoId) {
             try {
-              const watchData = await API.getWatchPlaylist(videoId, null, (u, o) => self._apiFetch(u, o));
+              const watchData = await self._getWatchPlaylistCached(videoId, null);
               if (!watchData || !watchData.length) return null;
               const single = watchData[0];
               return {
@@ -4617,9 +4619,64 @@ return wx(y4);})();
               console.warn(`${PLUGIN_LABEL} getTrack error:`, err);
               return null;
             }
+          },
+          async getRelatedTracks(videoId, trackInfo) {
+            try {
+              const rawId = typeof videoId === 'string' ? videoId.trim() : '';
+              const sourceType = String(trackInfo?.source_type || trackInfo?.provider_id || '').trim().toLowerCase();
+              const isYtId = /^[A-Za-z0-9_-]{11}$/.test(rawId);
+              const isYtSource = !sourceType || sourceType === SOURCE_TYPE || sourceType === PLUGIN_ID;
+
+              let seedVideoId = isYtId && isYtSource ? rawId : '';
+              const seedTitle = String(trackInfo?.title || '').trim().toLowerCase();
+              const seedArtist = String(trackInfo?.artist || '').trim().toLowerCase();
+
+              if (!seedVideoId && seedTitle) {
+                const query = `${trackInfo.title || ''} ${trackInfo.artist || ''}`.trim();
+                const sections = await API.search(query, (u, o) => self._apiFetch(u, o), 'songs');
+                for (const sec of (sections || [])) {
+                  const match = (sec.items || []).find(it => it && it.videoId);
+                  if (match?.videoId) {
+                    seedVideoId = match.videoId;
+                    break;
+                  }
+                }
+              }
+
+              if (!seedVideoId) return [];
+
+              const watchData = await self._getWatchPlaylistCached(seedVideoId, null);
+              if (!Array.isArray(watchData) || !watchData.length) return [];
+
+              return watchData
+                .filter(t => {
+                  if (!t || !t.videoId || t.videoId === seedVideoId) return false;
+                  if (seedTitle) {
+                    const tTitle = String(t.title || '').trim().toLowerCase();
+                    const tArtist = String(t.artist || '').trim().toLowerCase();
+                    if (tTitle === seedTitle && (!seedArtist || tArtist === seedArtist)) return false;
+                  }
+                  return true;
+                })
+                .map(t => ({
+                  id: t.videoId,
+                  external_id: t.videoId,
+                  source_type: SOURCE_TYPE,
+                  provider_id: SOURCE_TYPE,
+                  title: t.title || 'Unknown Title',
+                  artist: t.artist || 'Unknown Artist',
+                  album: t.album || undefined,
+                  duration: t.duration || 0,
+                  cover_url: t.thumb || ytThumb(t.videoId, 'hqdefault'),
+                }));
+            } catch (err) {
+              console.warn(`${PLUGIN_LABEL} getRelatedTracks error:`, err);
+              return [];
+            }
           }
         };
 
+        this._metadataProvider = metadataProviderImpl;
         api.metadata.registerProvider(metadataProviderImpl);
         if (PLUGIN_ID !== SOURCE_TYPE) {
           api.metadata.registerProvider({
@@ -4634,6 +4691,22 @@ return wx(y4);})();
       if (api.search?.registerSource) {
         api.search.registerSource(SOURCE_TYPE, (query, onResult) => {
           this._crossPluginSearch(query, onResult);
+        });
+      }
+
+      // Context menu: Play Song Radio (desktop right-click & mobile long-press)
+      if (api.ui?.registerContextMenuItem) {
+        api.ui.registerContextMenuItem({
+          target: 'track',
+          id: 'play-song-radio',
+          label: 'Play Song Radio',
+          icon: 'radio',
+          priority: 20,
+          when: (ctx) => Boolean(ctx.track && (ctx.track.external_id || ctx.track.title)),
+          action: async (ctx) => {
+            if (!ctx.track) return;
+            await this._playSongRadio(ctx.track);
+          },
         });
       }
 
@@ -4675,6 +4748,27 @@ return wx(y4);})();
 
     _apiFetch(url, opts = {}) {
       return this.api.fetch ? this.api.fetch(url, opts) : fetch(url, opts);
+    },
+
+    _getWatchPlaylistCached(videoId, playlistId) {
+      if (!videoId && !playlistId) return Promise.resolve([]);
+      const key = `${videoId || ''}:${playlistId || ''}`;
+      const cached = this._watchCache.get(key);
+      if (cached) return Promise.resolve(cached);
+      const inflight = this._watchInFlight.get(key);
+      if (inflight) return inflight;
+      const promise = API.getWatchPlaylist(videoId, playlistId, (u, o) => this._apiFetch(u, o))
+        .then(tracks => {
+          if (Array.isArray(tracks) && tracks.length > 0) {
+            this._watchCache.set(key, tracks);
+          }
+          return tracks || [];
+        })
+        .finally(() => {
+          this._watchInFlight.delete(key);
+        });
+      this._watchInFlight.set(key, promise);
+      return promise;
     },
 
     async _loadConfig() {
@@ -8447,12 +8541,93 @@ return wx(y4);})();
       }
     },
 
+    async _playSongRadio(track) {
+      if (!track) return;
+      const seedTrack = { ...track };
+      const seq = (this._radioSeq = (this._radioSeq || 0) + 1);
+
+      // Start playing the selected track right away and reset the queue to it
+      if (typeof this.api?.player?.playQueue === 'function') {
+        await this.api.player.playQueue([seedTrack], 0, {
+          type: 'playlist',
+          displayName: `Radio: ${seedTrack.title || 'Song Radio'}`,
+        });
+      } else if (typeof this.api?.player?.setTrack === 'function') {
+        await this.api.player.setTrack(seedTrack);
+      }
+
+      try {
+        const provider = this._metadataProvider;
+        if (!provider || typeof provider.getRelatedTracks !== 'function') {
+          console.warn(`${PLUGIN_LABEL} Play Song Radio: metadata provider unavailable`);
+          return;
+        }
+
+        const seedId = seedTrack.external_id || (seedTrack.source_type === SOURCE_TYPE ? String(seedTrack.id || '') : '');
+        const related = await provider.getRelatedTracks(seedId, seedTrack);
+        if (this._radioSeq !== seq) return;
+        if (!Array.isArray(related) || related.length === 0) return;
+
+        // Skip appending if the user already switched to a different track
+        if (typeof this.api?.player?.getCurrentTrack === 'function') {
+          try {
+            const current = await this.api.player.getCurrentTrack();
+            if (current) {
+              const sameExt = seedTrack.external_id && current.external_id === seedTrack.external_id;
+              const sameId = !seedTrack.external_id && current.id === seedTrack.id;
+              if (!sameExt && !sameId) return;
+            }
+          } catch (_) {}
+        }
+
+        const mapped = related
+          .filter(t => t && (t.external_id || t.id))
+          .map(t => {
+            const vid = String(t.external_id || t.id);
+            const qId = Math.abs(vid.split('').reduce((acc, c) => ((acc << 5) - acc) + c.charCodeAt(0) | 0, 0)) || Date.now();
+            return {
+              id: qId,
+              title: t.title || 'Unknown Title',
+              artist: t.artist || 'Unknown Artist',
+              album: t.album || '',
+              duration: t.duration || null,
+              cover_url: t.cover_url || ytThumb(vid),
+              source_type: SOURCE_TYPE,
+              external_id: vid,
+              path: `${SOURCE_TYPE}://${vid}`,
+              stream_url: null,
+            };
+          });
+
+        if (mapped.length > 0 && typeof this.api?.player?.addToQueue === 'function') {
+          let currentQueue = [];
+          if (typeof this.api?.player?.getQueue === 'function') {
+            try {
+              currentQueue = (await this.api.player.getQueue()) || [];
+            } catch (_) {}
+          }
+          const existingIds = new Set(
+            currentQueue
+              .map(t => t?.external_id || t?.path || (t?.id != null ? String(t.id) : ''))
+              .filter(Boolean)
+          );
+          if (seedTrack.external_id) existingIds.add(seedTrack.external_id);
+          const unique = mapped.filter(t => !existingIds.has(t.external_id));
+          if (unique.length > 0) {
+            await this.api.player.addToQueue(unique);
+          }
+        }
+      } catch (err) {
+        console.warn(`${PLUGIN_LABEL} Play Song Radio failed:`, err);
+      }
+    },
+
     async _loadWatchPlaylistIntoQueue(videoId, playlistId) {
       if (!videoId) return;
       if (this._loadingWatchFor === videoId) return;
       this._loadingWatchFor = videoId;
       try {
-        const tracks = await API.getWatchPlaylist(videoId, playlistId, (u, o) => this._apiFetch(u, o));
+        const tracks = await this._getWatchPlaylistCached(videoId, playlistId);
         if (!tracks || !tracks.length) return;
 
         // Skip the track itself (the one currently playing)
